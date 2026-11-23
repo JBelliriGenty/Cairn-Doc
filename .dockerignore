@@ -1,0 +1,6 @@
+# Only what the build reads: a change to the README or to the demo leaves the image as it is.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!www

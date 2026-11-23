@@ -1,0 +1,73 @@
+# Configuration reference
+
+Everything Cairn Doc reads, key by key. The [README](../README.md) explains
+what it does; this page is what you edit.
+
+Cairn Doc reads one JSON file, given as its first argument
+(`/etc/cairn-doc/config.json` in the Docker image). It keeps no state: no
+database, no cache on disk.
+
+```json
+{
+  "listen": "10.0.0.5:9096",
+  "trusted_proxies": ["10.0.0.2"],
+  "require_groups": ["doc-users"],
+  "plan_url": "https://plan.example.org",
+  "ticket_keys": ["SHOP", "WEB"],
+  "repos": [
+    { "name": "infra", "title": "Infrastructure", "path": "/repos/infra" },
+    { "name": "shop", "title": "Shop", "path": "/repos/shop" }
+  ]
+}
+```
+
+| Key | Default | |
+|---|---|---|
+| `listen` | `127.0.0.1:9096` | Address and port, plain HTTP. TLS is the proxy's job. |
+| `trusted_proxies` | none, required | IP addresses of the reverse proxies whose identity headers are believed. A request from any other address is refused (403), whatever its headers. |
+| `require_groups` | `[]` | If not empty, only people in one of these groups (header `Remote-Groups`) get in. |
+| `plan_url` | empty | Address of a [Cairn Plan](https://github.com/JBelliriGenty/Cairn-Plan). Empty: ticket keys are plain text. |
+| `ticket_keys` | `[]` | Project keys read as tickets: `SHOP-51` becomes a link to `<plan_url>/#/t/SHOP-51`. |
+| `repos` | none | The clones to read. Each one has a `name` (letters, digits, `-`, `_`), a `title` and a `path`. |
+
+An unknown key stops the tool at start, with the key named.
+
+## Repositories
+
+Mount each clone read-only. Cairn Doc never writes to it. To publish an
+update, run `git pull` in the clone (a cron job does it well): the next
+request sees the new files.
+
+```sh
+docker run -d --name cairn-doc --restart unless-stopped \
+  -p 127.0.0.1:9096:9096 \
+  -v "$PWD/config.json:/etc/cairn-doc/config.json:ro" \
+  -v /srv/clones/infra:/repos/infra:ro \
+  cairn-doc
+```
+
+The container runs as `nobody`: the clones must be readable by everyone.
+In the image the tool must listen on an address the proxy reaches, for
+example `0.0.0.0:9096` with `--network host` or a published port, and the
+firewall must let only the proxy in.
+
+## What is read
+
+- Every `.md` file of a clone, and the images (`png`, `jpg`, `gif`, `webp`) a doc shows.
+- Left out: hidden folders, `node_modules`, `target`, `vendor`, symbolic links.
+- Any other path is refused.
+- The raw HTML of a doc is shown as text. Only `<br>` is kept. HTML comments and a YAML front matter are handled as the forges do.
+
+## Archives
+
+A dated journal (`*-journal.md`) or a doc whose title says « archivé »,
+« arrêté le », « démonté » or « abandonné » goes to a closed « Archives »
+block at the end of its repository. These words are French on purpose: the
+tool was written for French docs.
+
+## Sign-in
+
+There is no login page. Put the tool behind a reverse proxy that signs
+people in (Authelia, Authentik, oauth2-proxy…) and overwrites `Remote-User`
+and `Remote-Groups` on every request. Nothing but the proxy may reach
+`listen`.

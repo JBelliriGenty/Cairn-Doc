@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<!-- cairn-doc (embedded in the binary). CSP: no inline JS or CSS. -->
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cairn Doc</title>
+  <link href="icon.svg" rel="icon" type="image/svg+xml">
+  <link href="doc.css" rel="stylesheet">
+  <script src="doc.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="top">
+      <a class="brand" href="#/">
+        <img src="icon.svg" class="logo" alt="">
+        <span><b>Cairn Doc</b><small id="who"></small></span>
+      </a>
+      <button id="menu" type="button" aria-controls="nav">Docs</button>
+    </div>
+    <form id="search" role="search">
+      <input id="q" type="search" placeholder="Chercher un mot" aria-label="Chercher dans toutes les docs" autocomplete="off">
+      <button type="submit">Chercher</button>
+    </form>
+    <nav id="nav" aria-label="Docs par dépôt"></nav>
+    <small id="version" class="side-foot"></small>
+  </aside>
+  <main id="view"></main>
+</div>
+</body>
+</html>

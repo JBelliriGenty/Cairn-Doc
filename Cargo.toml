@@ -1,0 +1,18 @@
+[package]
+name = "cairn-doc"
+version = "0.2.1"
+edition = "2021"
+rust-version = "1.85"
+description = "One place to read and search the Markdown docs of several git repositories: one binary, no database, read-only, sign-in left to an authenticating reverse proxy"
+license = "MIT"
+
+[dependencies]
+tiny_http = "0.12"
+serde_json = "1"
+# Markdown to HTML (CommonMark, tables). Raw HTML of a doc is shown as text.
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
