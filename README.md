@@ -11,6 +11,14 @@ One binary, no database, read-only.
 - Gives a numbered procedure a step cursor.
 - Measures two rules of simplified technical writing: sentences of 25 words
   at most, paragraphs of 6 sentences at most. It measures; it does not block.
+- Maps the code of each repository: folders, lines and the imports between
+  them (Rust, Python, TypeScript/JavaScript, Ansible, Tofu modules), as a
+  diagram and a list. Built
+  from the clone at each visit. A click on a file shows its code, read-only
+  and colored, with a « Modifier » link to the forge if `edit_url` is set
+  (files over 512 KiB and files that look secret are never shown). With
+  `summaries_dir`, one sentence per folder is shown, read from
+  `<summaries_dir>/<repo>.json` (`{"folder": {"text": "..."}}`).
 
 ## Sign-in
 

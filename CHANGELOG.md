@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.10.0 — 2026-11-27
+
+- A click on a file of a folder (code map) shows its code in the middle of the
+  page, read-only, with line numbers and colors (comments, strings, numbers,
+  key words, type names, YAML keys). Every file of the folder can be opened:
+  past the 12 largest, they are in « et N autres fichiers ».
+- Its address is the one of its folder with `?f=<path>`: copy it, or use the
+  « Copier » button. « Fermer » goes back to the diagram.
+- `repos[].edit_url` (optional): address of the editor of the forge; the path
+  of the file goes after it. The code view then has a « Modifier » link.
+- New `/api/code`: same guard as the map (only files of the map), 512 KiB at
+  most. Never shown: a file whose name says secret (`secret`, `sops`,
+  `password`, `token`, `.env`…), or whose text holds a private key or a
+  SOPS-encrypted value.
+
+## 0.9.0 — 2026-11-27
+
+- Python imports in the code map: `from pkg import mod` leads to the submodule
+  `pkg/mod.py` when there is one, else to the package; `from . import x` leads
+  to the package (`__init__.py`) when `x` is no file.
+- Absolute Python imports are also looked for in the `src/` folder beside each
+  parent folder (the "src layout": `tests/` beside `src/`).
+- Each folder of the panel shows its link and a « Copier » button.
+
+## 0.8.0 — 2026-11-27
+
+- A link to a folder of the code map: `#/c/<repo>/<folder>` opens the map with
+  the folder open in the panel and its box centered in the diagram. Depth 3
+  when the folder is a block there, else the depth of the folder (deeper than
+  4: its parent at depth 4). The chosen box stays centered when the window
+  changes size.
+- Choosing a folder (box or panel) puts its link in the address bar, without
+  a new entry in the history: copy it from there. Changing the depth goes
+  back to the link of the repository.
+- An unknown folder shows a warning above the list, with the whole repository at depth 3.
+- A folder without a box in the diagram (no import at that depth, or not
+  among the 18 largest) opens in the panel only.
+- In a doc, a mention `#/c/…` (alone or after the address of the site) is a
+  link, and so is a Markdown link `[…](#/c/…)`.
+
+## 0.7.0 — 2026-11-27
+
+- A doc shows the tickets of Cairn Plan that name it: « docs/36 » for a
+  numbered doc, « ADR 0083 » for a decision, else the path of the file. Open
+  tickets first; the box is open when 1 to 5 are open.
+- The browser reads them from Cairn Plan (`/api/search`) with the session of
+  the person: only the projects that person sees. Needs Cairn Plan 0.37 with
+  `search_origins` set to the address of Cairn Doc. The page allows that
+  address in `connect-src`.
+- `repos[].project` (optional): the key of the Cairn Plan project of a
+  repository; its docs show the tickets of that project only.
+
+## 0.6.0 — 2026-11-27
+
+- « Comprendre le code » takes the whole page: the diagram in the middle, the
+  folders in a panel on the right, the menu of the docs on the left. Under
+  1100 px, the panel goes under the diagram.
+- Inside the diagram: wheel = zoom at the pointer, drag = move, buttons + − and
+  « Ajuster » (whole diagram), double click = whole diagram. It opens at a
+  readable size (75 % at least), and follows a resize of the window.
+- A click on a box opens its folder in the panel; opening a folder in the
+  panel centers its box. The sentence of a folder is the tooltip of its box.
+- A diagram much taller or wider than the frame is drawn in the other direction.
+
+## 0.5.0 — 2026-11-27
+
+- « Comprendre le code » shows one sentence per folder, under its name.
+  The sentences come from `<summaries_dir>/<repo>.json` (new optional key
+  `summaries_dir`), written by a job beside the tool. In the infra, that job
+  is `summarize.py` (Claude Haiku), run after each update of the clones, for
+  the folders whose git tree changed.
+
+## 0.4.0 — 2026-11-27
+
+- « Comprendre le code » reads Ansible and Tofu links: roles of a play and of
+  `meta` dependencies, `include_role` / `import_role`, `import_playbook`,
+  `include_tasks` / `import_tasks`, and `source = "./…"` of a Tofu module.
+  A role is shown by its `tasks/main.yml` (else `meta`, else `defaults`).
+  A name built with `{{ }}` is known only at run time: left out.
+
+## 0.3.0 — 2026-11-27
+
+- « Comprendre le code » (one page per repository, `#/c/<repo>`): the files of
+  code grouped by folder, with their lines and the imports between folders.
+  A cursor sets the depth of the folders. A Mermaid diagram shows the largest
+  folders and the links between them; the list shows them all, with their docs.
+- Built by the server at each visit from the clone (`/api/map`): no CI step,
+  no generated file in the repositories. Imports are read for Rust (`mod`,
+  `use crate::`), Python (`import`, `from`) and TypeScript/JavaScript
+  (relative paths and `@/`).
+
 ## 0.2.1 — 2026-11-23
 
 - A front matter (YAML between two `---` at the top of a doc) is shown as a block

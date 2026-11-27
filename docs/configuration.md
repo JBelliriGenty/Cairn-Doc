@@ -15,7 +15,8 @@ database, no cache on disk.
   "plan_url": "https://plan.example.org",
   "ticket_keys": ["SHOP", "WEB"],
   "repos": [
-    { "name": "infra", "title": "Infrastructure", "path": "/repos/infra" },
+    { "name": "infra", "title": "Infrastructure", "path": "/repos/infra",
+      "edit_url": "https://git.example.org/ops/infra/_edit/main/" },
     { "name": "shop", "title": "Shop", "path": "/repos/shop" }
   ]
 }
@@ -28,7 +29,7 @@ database, no cache on disk.
 | `require_groups` | `[]` | If not empty, only people in one of these groups (header `Remote-Groups`) get in. |
 | `plan_url` | empty | Address of a [Cairn Plan](https://github.com/JBelliriGenty/Cairn-Plan). Empty: ticket keys are plain text. |
 | `ticket_keys` | `[]` | Project keys read as tickets: `SHOP-51` becomes a link to `<plan_url>/#/t/SHOP-51`. |
-| `repos` | none | The clones to read. Each one has a `name` (letters, digits, `-`, `_`), a `title` and a `path`. |
+| `repos` | none | The clones to read. Each one has a `name` (letters, digits, `-`, `_`), a `title` and a `path`, and may have a `project`: the key of its Cairn Plan project (A-Z, 0-9). The docs of that repository then show the tickets of that project only. It may also have an `edit_url`: the address of the editor of the forge, the path of a file goes after it (Forgejo or Gitea: `https://<forge>/<org>/<repo>/_edit/<branch>/`; GitHub: `https://github.com/<org>/<repo>/edit/<branch>/`). The code view then shows a « Modifier » link. |
 
 An unknown key stops the tool at start, with the key named.
 
@@ -55,6 +56,7 @@ firewall must let only the proxy in.
 
 - Every `.md` file of a clone, and the images (`png`, `jpg`, `gif`, `webp`) a doc shows.
 - Left out: hidden folders, `node_modules`, `target`, `vendor`, symbolic links.
+- For the code map and the code view: the files of code (see the README). A file over 512 KiB, a file whose name says secret, and a text that holds a private key or a SOPS-encrypted value are never shown.
 - Any other path is refused.
 - The raw HTML of a doc is shown as text. Only `<br>` is kept. HTML comments and a YAML front matter are handled as the forges do.
 

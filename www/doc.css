@@ -121,3 +121,88 @@ details.ste p { margin: 8px 0 0 }
   .navopen #nav { display: grid }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important } }
+
+/* Map of the code ("Comprendre le code") */
+#nav a.code-map { font-size: .86rem; color: var(--accent) }
+.map { display: grid; gap: 10px; min-width: 0 }
+details.module { border-top: 1px solid var(--line); padding: 8px 0 }
+details.module > summary { cursor: pointer; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; align-items: baseline }
+details.module > summary b { font-family: var(--mono); font-size: .95rem; overflow-wrap: anywhere }
+details.module .about { grid-column: 1 / -1; color: var(--muted); font-size: .92rem; font-weight: 400 }
+details.module .bar { grid-column: 1 / -1; height: 6px; background: var(--accent-soft); border-radius: 3px; overflow: hidden }
+details.module .bar > span { display: block; height: 100%; background: var(--accent) }
+details.module p, details.module ul { margin: 8px 0 0; max-width: 78ch; font-size: .93rem; overflow-wrap: anywhere }
+details.module ul { padding-left: 1.4em; font-size: .85rem }
+
+/* "Comprendre le code" on the whole page: the diagram in the middle (zoom, move),
+   the folders in a panel on the right. The menu of the docs stays on the left. */
+body.wide main { max-width: none; height: 100vh; padding: 16px 20px; gap: 12px 16px; align-content: stretch;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); grid-template-rows: auto minmax(0, 1fr) }
+.map-head { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 8px 24px }
+.map-head h1 { font-size: 1.6rem }
+.map-head p { margin: 2px 0 0 }
+.map-head .control { max-width: none }
+details.help { display: inline; color: var(--muted) }
+details.help summary { display: inline; cursor: pointer; text-decoration: underline dotted }
+details.help p { max-width: 80ch; margin: 6px 0 0 }
+.map-canvas { position: relative; overflow: hidden; min-height: 0; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; cursor: grab; touch-action: none; user-select: none }
+.map-canvas:active { cursor: grabbing }
+.map-stage { position: absolute; top: 0; left: 0; transform-origin: 0 0 }
+.map-stage.moving { transition: transform .3s ease }
+.map-stage .mermaid { border: 0; padding: 0; background: none; overflow: visible }
+.map-stage .mermaid svg { max-width: none; margin: 0 }
+.map-stage .callout { margin: 16px; max-width: 50ch }
+.map-stage g.node { cursor: pointer }
+.map-stage g.node:hover rect, .map-stage g.node.chosen rect { stroke: var(--accent) !important; stroke-width: 3px !important }
+.map-tools { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; z-index: 1 }
+.map-tools button { min-width: 36px; padding: 4px 10px; font-size: 15px }
+.map-side { min-height: 0; overflow-y: auto; padding-right: 4px }
+.map-side h2 { margin: 0 !important; padding-top: 0; border-top: 0; font-size: 1.15rem }
+.map-side details.module p, .map-side details.module ul { max-width: none }
+@media (max-width: 1100px) {
+  body.wide main { height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 65vh auto }
+  .map-side { overflow: visible }
+}
+
+/* The code of a file, in the place of the diagram (same cell of the grid, above it) */
+.map-canvas, .code-view { grid-row: 2; grid-column: 1 }
+.code-view { z-index: 2; display: flex; flex-direction: column; min-height: 0; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  --tk-c: #6b7785; --tk-s: #0f7b3e; --tk-n: #b45309; --tk-k: #7c3aed; --tk-t: #1d5aa6 }
+@media (prefers-color-scheme: dark) { .code-view { --tk-c: #8b97a8; --tk-s: #7ee2a0; --tk-n: #f6b36b; --tk-k: #c4a5ff; --tk-t: #7eaef0 } }
+.code-view[hidden] { display: none }
+.code-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 8px 12px; border-bottom: 1px solid var(--line) }
+.code-head b { font-family: var(--mono); font-size: .9rem; overflow-wrap: anywhere }
+.code-tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px }
+.code-wait { margin: 16px }
+a.button { font: 600 14px var(--text); color: var(--accent); background: var(--panel); border: 1.5px solid var(--accent);
+  border-radius: 999px; padding: 5px 14px; text-decoration: none }
+a.button:hover { background: var(--accent-soft) }
+.code-body { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start }
+.code-body pre { margin: 0; padding: 10px 12px; font: 13px/1.55 var(--mono); tab-size: 4; background: none; border: 0 }
+.code-body .gutter { position: sticky; left: 0; color: var(--muted); text-align: right; user-select: none;
+  background: var(--panel); border-right: 1px solid var(--line) }
+.code-body .src { flex: 1; white-space: pre }
+.code-body code { font: inherit }
+.tk-c { color: var(--tk-c); font-style: italic }
+.tk-s { color: var(--tk-s) }
+.tk-n { color: var(--tk-n) }
+.tk-k { color: var(--tk-k); font-weight: 600 }
+.tk-t { color: var(--tk-t) }
+button.file { font: inherit; color: var(--accent); background: none; border: 0; border-radius: 3px; padding: 0; cursor: pointer; text-align: left }
+button.file:hover { background: none; text-decoration: underline }
+details.more > summary { cursor: pointer }
+
+/* Tickets of Cairn Plan that name the doc */
+.tickets-box:empty { display: none }
+details.tickets { font-size: .92rem; max-width: 78ch; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; background: var(--panel) }
+details.tickets summary { cursor: pointer; font-weight: 600 }
+details.tickets ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px }
+details.tickets li.closed { opacity: .65 }
+details.tickets .excerpt { display: block; margin-left: 2px; overflow-wrap: anywhere }
+.chip.state-in_progress, .chip.state-todo { color: var(--accent) }
+.chip.state-waiting { color: var(--attention) }
+.chip.state-done { color: var(--ok) }
+.chip.state-backlog, .chip.state-cancelled { color: var(--muted) }
+.copy-link code { overflow-wrap: anywhere; font-size: .85rem }

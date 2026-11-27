@@ -16,7 +16,7 @@ const ICON: &str = include_str!("../www/icon.svg");
 const MERMAID_PATH: &str = "/mermaid-11.12.0.min.js";
 const MERMAID: &str = include_str!("../www/mermaid-11.12.0.min.js");
 
-const KEYS: [&str; 6] = ["listen", "trusted_proxies", "require_groups", "plan_url", "ticket_keys", "repos"];
+const KEYS: [&str; 7] = ["listen", "trusted_proxies", "require_groups", "plan_url", "ticket_keys", "repos", "summaries_dir"];
 const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 /// A sentence longer than this is counted as long (the house rule for an explanation).
 const LONG_SENTENCE: usize = 25;
@@ -28,6 +28,12 @@ struct Repo {
     name: String,
     title: String,
     path: PathBuf,
+    /// Key of the Cairn Plan project of this repository: its docs show the tickets
+    /// of that project only. Empty: the tickets of every project.
+    project: String,
+    /// Address of the editor of the forge, the path of a file goes after it
+    /// (Forgejo: https://forge/org/repo/_edit/main/). Empty: no "Modifier" link.
+    edit_url: String,
 }
 
 struct Config {
@@ -37,10 +43,18 @@ struct Config {
     plan_url: String,
     ticket_keys: Vec<String>,
     repos: Vec<Repo>,
+    /// Folder of <repo>.json written by summarize.py: one sentence per folder of code.
+    summaries_dir: Option<PathBuf>,
 }
 
 fn strings(v: &Value, key: &str) -> Vec<String> {
     v[key].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// One plain http(s) address: it goes into the CSP (plan_url) or a link (edit_url).
+fn plain_url(u: &str) -> bool {
+    (u.starts_with("https://") || u.starts_with("http://"))
+        && !u.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"' | '<' | '>'))
 }
 
 fn config(v: &Value) -> Config {
@@ -54,7 +68,11 @@ fn config(v: &Value) -> Config {
         .map(|r| {
             let name = r["name"].as_str().expect("repos[].name").to_string();
             assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "repos[].name: letters, digits, - and _ only: {name}");
-            Repo { title: r["title"].as_str().unwrap_or(&name).to_string(), path: PathBuf::from(r["path"].as_str().expect("repos[].path")), name }
+            let project = r["project"].as_str().unwrap_or("").to_string();
+            assert!(project.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()), "repos[].project: a key of Cairn Plan (A-Z, 0-9): {project}");
+            let edit_url = r["edit_url"].as_str().unwrap_or("").to_string();
+            assert!(edit_url.is_empty() || plain_url(&edit_url), "repos[].edit_url: one http(s) address: {edit_url}");
+            Repo { title: r["title"].as_str().unwrap_or(&name).to_string(), path: PathBuf::from(r["path"].as_str().expect("repos[].path")), name, project, edit_url }
         })
         .collect();
     let cfg = Config {
@@ -64,8 +82,11 @@ fn config(v: &Value) -> Config {
         plan_url: v["plan_url"].as_str().unwrap_or("").trim_end_matches('/').to_string(),
         ticket_keys: strings(v, "ticket_keys"),
         repos,
+        summaries_dir: v["summaries_dir"].as_str().map(PathBuf::from),
     };
     assert!(!cfg.trusted_proxies.is_empty(), "trusted_proxies is empty: nobody could sign in");
+    // plan_url goes into the CSP of the page (connect-src): one plain address, nothing more
+    assert!(cfg.plan_url.is_empty() || plain_url(&cfg.plan_url), "plan_url: one http(s) address: {}", cfg.plan_url);
     assert!(!cfg.repos.is_empty(), "repos is empty: nothing to show");
     cfg
 }
@@ -232,7 +253,7 @@ fn list(cfg: &Config, user: &str) -> Value {
                     json!({ "archived": archived(&p, &t), "path": p, "title": t })
                 })
                 .collect();
-            json!({ "name": r.name, "title": r.title, "files": docs })
+            json!({ "name": r.name, "title": r.title, "project": r.project, "edit_url": r.edit_url, "files": docs })
         })
         .collect();
     json!({ "user": user, "version": env!("CARGO_PKG_VERSION"), "plan_url": cfg.plan_url, "ticket_keys": cfg.ticket_keys, "repos": repos })
@@ -272,6 +293,286 @@ fn search(cfg: &Config, q: &str) -> Value {
     // the docs up to date first, the archives after (stable: repository order kept)
     docs.sort_by_key(|d| d["archived"].as_bool() == Some(true));
     json!({ "docs": docs, "total": total, "more": more })
+}
+
+/// Files of code shown in the map. Links between files are found for rs, py, ts/js, Ansible yml and tf.
+const CODE: [&str; 17] = ["rs", "py", "ts", "tsx", "js", "jsx", "mjs", "go", "sh", "sql", "tf", "yml", "yaml", "j2", "css", "html", "toml"];
+/// A larger file is generated or minified: counted, not read for links.
+const MAX_CODE_BYTES: usize = 512 * 1024;
+
+/// A path with its "." and ".." resolved. None: it leaves the repository.
+fn norm(p: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for s in p.split('/') {
+        match s {
+            "" | "." => {}
+            ".." => { out.pop()?; }
+            s => out.push(s),
+        }
+    }
+    Some(out.join("/"))
+}
+
+fn parent(p: &str) -> &str {
+    p.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn join(dir: &str, rel: &str) -> Option<String> {
+    norm(&if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") })
+}
+
+/// The folders from the folder of the file up to the root of the repository ("").
+fn ancestors(path: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut d = parent(path);
+    loop {
+        out.push(d);
+        if d.is_empty() { return out; }
+        d = parent(d);
+    }
+}
+
+/// The quoted names after each marker: `from "x"`, `import("x")`, `require('x')`.
+fn quoted_after<'a>(text: &'a str, markers: &[&str]) -> Vec<&'a str> {
+    let mut out = vec![];
+    for m in markers {
+        for (at, _) in text.match_indices(m) {
+            let rest = text[at + m.len()..].trim_start();
+            let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else { continue };
+            if let Some(end) = rest[1..].find(q) {
+                out.push(&rest[1..1 + end]);
+            }
+        }
+    }
+    out
+}
+
+/// Candidate files for each import of a file, most likely first. `marker` tells
+/// whether a file exists at the root of a folder (tsconfig.json, Cargo.toml).
+fn imports(path: &str, text: &str, marker: &dyn Fn(&str) -> bool) -> Vec<Vec<String>> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    let dir = parent(path);
+    let mut out = vec![];
+    match ext.as_str() {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" => {
+            // ponytail: "@/" is read as <folder of tsconfig.json>/src/, the Next.js default; read compilerOptions.paths if a repo differs
+            let ts_root = ancestors(path).into_iter().find(|d| marker(&join(d, "tsconfig.json").unwrap_or_default()));
+            // comment lines left out: `// see Array.from("x")` is not an import
+            let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//") && !l.trim_start().starts_with('*')).collect::<Vec<_>>().join("\n");
+            for spec in quoted_after(&code, &["from", "import(", "require(", "import "]) {
+                let base = if spec.starts_with("./") || spec.starts_with("../") {
+                    join(dir, spec)
+                } else if let (Some(rest), Some(root)) = (spec.strip_prefix("@/"), ts_root) {
+                    join(root, &format!("src/{rest}"))
+                } else {
+                    None   // a package, not a file of the repository
+                };
+                if let Some(b) = base {
+                    out.push(["", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js"].iter().map(|x| format!("{b}{x}")).collect());
+                }
+            }
+        }
+        "py" => {
+            // one statement per line: comments cut, `from x import (` joined with its next lines up to ")"
+            let mut stmts: Vec<String> = vec![];
+            let mut open = false;
+            for l in text.lines() {
+                let l = l.split('#').next().unwrap_or("").trim();
+                if open {
+                    stmts.last_mut().unwrap().push_str(&format!(" {l}"));
+                } else {
+                    stmts.push(l.to_string());
+                }
+                let last = stmts.last().unwrap();
+                open = last.starts_with("from ") && last.contains(" import (") && !last.contains(')');
+            }
+            for l in stmts.iter().map(String::as_str) {
+                // (module, names imported from it): `from a.b import c, d` gives ("a.b", [c, d])
+                let pairs: Vec<(&str, Vec<&str>)> = if let Some(r) = l.strip_prefix("from ") {
+                    let (m, names) = r.split_once(" import ").unwrap_or((r, ""));
+                    let names = names
+                        .split(',')
+                        .filter_map(|n| n.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()).split_whitespace().next())
+                        .filter(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                        .collect();
+                    vec![(m.trim(), names)]
+                } else if let Some(r) = l.strip_prefix("import ") {
+                    r.split(',').filter_map(|m| m.split_whitespace().next()).map(|m| (m, vec![])).collect()
+                } else {
+                    continue;
+                };
+                for (m, names) in pairs {
+                    let dots = m.len() - m.trim_start_matches('.').len();
+                    let rel = m[dots..].replace('.', "/");
+                    let roots: Vec<String> = if dots > 0 {
+                        // from . import x / from ..a import b: relative to the package of the file
+                        (1..dots).try_fold(dir.to_string(), |d, _| (!d.is_empty()).then(|| parent(&d).to_string())).into_iter().collect()
+                    } else {
+                        // nearest package root first; each folder and its src/ (the "src layout":
+                        // tests/ beside src/ import the package that lives in src/)
+                        ancestors(path).into_iter().flat_map(|d| [d.to_string(), join(d, "src").unwrap_or_default()]).collect()
+                    };
+                    // in one root: a module file, or a package (its __init__.py)
+                    let at = |r: &str, rel: &str| -> Vec<String> {
+                        if rel.is_empty() { return join(r, "__init__.py").into_iter().collect(); }
+                        [format!("{rel}.py"), format!("{rel}/__init__.py")].iter().filter_map(|f| join(r, f)).collect()
+                    };
+                    // `from pkg import mod`: the submodule if there is one, else the package;
+                    // the nearest root first, for the submodule and the package alike
+                    for n in &names {
+                        let sub = if rel.is_empty() { n.to_string() } else { format!("{rel}/{n}") };
+                        out.push(roots.iter().flat_map(|r| at(r, &sub).into_iter().chain(at(r, &rel))).collect());
+                    }
+                    if names.is_empty() && !rel.is_empty() {
+                        out.push(roots.iter().flat_map(|r| at(r, &rel)).collect());
+                    }
+                }
+            }
+        }
+        "rs" => {
+            let src = ancestors(path).into_iter().find(|d| marker(&join(d, "Cargo.toml").unwrap_or_default())).and_then(|d| join(d, "src"));
+            // the folder of the submodules of this file: its own folder for main.rs, lib.rs and mod.rs
+            let stem = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".rs");
+            let mods = if ["main", "lib", "mod"].contains(&stem) { dir.to_string() } else { join(dir, stem).unwrap_or_default() };
+            for l in text.lines().map(str::trim_start) {
+                let l = l.strip_prefix("pub ").unwrap_or(l);
+                if let Some(name) = l.strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
+                    out.push([format!("{name}.rs"), format!("{name}/mod.rs")].iter().filter_map(|f| join(&mods, f)).collect());
+                } else if let (Some(r), Some(src)) = (l.strip_prefix("use crate::"), &src) {
+                    let segs: Vec<&str> = r.split("::").take_while(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')).collect();
+                    out.push((1..=segs.len()).rev().flat_map(|n| {
+                        let p = segs[..n].join("/");
+                        [format!("{p}.rs"), format!("{p}/mod.rs")].map(|f| join(src, &f).unwrap_or_default())
+                    }).collect());
+                }
+            }
+        }
+        "yml" | "yaml" => {
+            // Ansible, read line by line (no YAML parser): roles of a play or of meta
+            // dependencies, include_role/import_role, import_playbook, include_tasks/import_tasks.
+            // A name built with "{{ }}" is only known at run time: left out.
+            let value = |s: &str| Some(s.split(" #").next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').to_string()).filter(|v| !v.is_empty() && !v.contains("{{"));
+            let role = |name: &str| -> Vec<String> {
+                ancestors(path).into_iter().flat_map(|a| {
+                    let roots = [join(a, "roles"), (a == "roles" || a.ends_with("/roles")).then(|| a.to_string())];
+                    roots.into_iter().flatten().flat_map(|r| ["tasks/main.yml", "tasks/main.yaml", "meta/main.yml", "defaults/main.yml"].map(|f| join(&r, &format!("{name}/{f}")).unwrap_or_default()))
+                }).collect()
+            };
+            let lines: Vec<(usize, &str)> = text.lines().map(|l| (l.len() - l.trim_start().len(), l.trim())).collect();
+            let key = |l: &str, k: &str| -> Option<String> {
+                let l = l.strip_prefix("- ").unwrap_or(l).trim_start();
+                let l = l.strip_prefix("ansible.builtin.").unwrap_or(l);
+                l.strip_prefix(k).and_then(|r| r.strip_prefix(':')).map(|r| r.trim().to_string())
+            };
+            let mut i = 0;
+            while i < lines.len() {
+                let (indent, l) = lines[i];
+                i += 1;
+                if key(l, "roles").or_else(|| key(l, "dependencies")).is_some_and(|r| r.is_empty() || r.starts_with('#')) {
+                    // the list under the key: "- name", "- role: name", "- { role: name, ... }"
+                    let mut item = None;
+                    while i < lines.len() {
+                        let (ind, l) = lines[i];
+                        if l.is_empty() || l.starts_with('#') { i += 1; continue; }
+                        let first = *item.get_or_insert(ind);
+                        if ind < first || ind < indent || (ind == first && !l.starts_with("- ")) { break; }
+                        i += 1;
+                        if ind == first {
+                            let it = l[2..].trim().trim_start_matches('{').trim();
+                            let name = key(it, "role").or_else(|| key(it, "name")).unwrap_or_else(|| it.to_string());
+                            if let Some(n) = value(name.split(',').next().unwrap_or("").trim_end_matches('}')) { out.push(role(&n)); }
+                        }
+                    }
+                } else if key(l, "include_role").or_else(|| key(l, "import_role")).is_some() {
+                    // name: on one of the next lines, deeper than the key
+                    if let Some(n) = lines[i..].iter().take_while(|(ind, _)| *ind > indent).find_map(|(_, l)| key(l, "name")).and_then(|n| value(&n)) {
+                        out.push(role(&n));
+                    }
+                } else if let Some(f) = key(l, "import_playbook").or_else(|| key(l, "include_tasks")).or_else(|| key(l, "import_tasks")).and_then(|f| value(&f)) {
+                    out.push(join(dir, &f).into_iter().collect());
+                }
+            }
+        }
+        "tf" => {
+            // Tofu: `source = "./modules/x"` of a module block; the folder is shown by its main.tf
+            for l in text.lines().map(str::trim) {
+                let Some(v) = l.strip_prefix("source").map(str::trim_start).and_then(|r| r.strip_prefix('=')) else { continue };
+                let Some((v, _)) = v.trim().strip_prefix('"').and_then(|r| r.split_once('"')) else { continue };
+                if v.starts_with("./") || v.starts_with("../") {
+                    out.push(join(dir, &format!("{v}/main.tf")).into_iter().collect());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The map of the code of a repository: each file with its lines and the files it
+/// uses. Built at each request from the clone. ponytail: every file is read again
+/// (Blog: about 700 files, a few ms); a cache keyed on the commit if it gets slow.
+fn code_map(repo: &Repo) -> Value {
+    let paths = files(&repo.path, &CODE);
+    let index: std::collections::HashMap<&str, usize> = paths.iter().enumerate().map(|(i, p)| (p.as_str(), i)).collect();
+    let marker = |p: &str| fs::symlink_metadata(repo.path.join(p)).is_ok_and(|m| m.is_file());
+    let out: Vec<Value> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let full = repo.path.join(p);
+            let big = fs::metadata(&full).map_or(true, |m| m.len() as usize > MAX_CODE_BYTES);
+            let bytes = if big { vec![] } else { fs::read(&full).unwrap_or_default() };
+            let text = String::from_utf8_lossy(&bytes);
+            let lines = text.lines().count();
+            let mut deps: Vec<usize> = if big {
+                vec![]
+            } else {
+                imports(p, &text, &marker).iter().filter_map(|c| c.iter().find_map(|f| index.get(f.as_str()).copied())).filter(|&d| d != i).collect()
+            };
+            deps.sort_unstable();
+            deps.dedup();
+            json!({ "path": p, "lines": lines, "deps": deps })
+        })
+        .collect();
+    json!({ "files": out })
+}
+
+/// Words in a file name that say "secret": such a file is never shown, whatever it holds.
+const SECRET_NAMES: [&str; 9] = ["secret", "sops", "password", "passwd", "credential", "token", "private", ".env", "id_rsa"];
+
+/// The text of a file of the code map, to read it in the page. Refused: a path out
+/// of the map (same guard as the docs), a file over 512 KiB, a name that says
+/// "secret", a text that holds a private key or a SOPS-encrypted value.
+fn code_text(repo: &Repo, path: &str) -> Result<String, &'static str> {
+    let name = path.to_lowercase();
+    if SECRET_NAMES.iter().any(|w| name.contains(w)) {
+        return Err("secret");
+    }
+    if !files(&repo.path, &CODE).iter().any(|f| f == path) {
+        return Err("no such file");
+    }
+    // the size first: a huge file is never loaded
+    if fs::metadata(repo.path.join(path)).map_or(true, |m| m.len() as usize > MAX_CODE_BYTES) {
+        return Err("too big");
+    }
+    let bytes = fs::read(repo.path.join(path)).map_err(|_| "no such file")?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // "PRIVATE KEY": PEM and OpenSSH keys, and PGP "PRIVATE KEY BLOCK"
+    if text.contains("PRIVATE KEY") || text.contains("ENC[AES256_GCM") {
+        return Err("secret");
+    }
+    Ok(text)
+}
+
+/// The sentence of each folder, from <summaries_dir>/<repo>.json. The name of a
+/// repository is checked at start (letters, digits, - and _): no path from outside.
+fn summaries(cfg: &Config, repo: &Repo) -> Value {
+    let Some(dir) = &cfg.summaries_dir else { return json!({}) };
+    let v: Value = fs::read(dir.join(format!("{}.json", repo.name))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let out: serde_json::Map<String, Value> = v.as_object().into_iter().flatten()
+        .filter_map(|(k, e)| e["text"].as_str().map(|t| (k.clone(), json!(t))))
+        .collect();
+    Value::Object(out)
 }
 
 /// Value of a key of the query string, decoded.
@@ -322,15 +623,21 @@ fn user(cfg: &Config, r: &Request) -> Option<String> {
 
 // The page alone gets `style-src 'unsafe-inline'`: Mermaid puts a <style> element and
 // style attributes in each SVG it draws. `script-src` stays closed (`default-src 'self'`).
-fn csp(ctype: &str) -> &'static str {
+// With plan_url, the page may also read Cairn Plan (`connect-src`): the tickets of a doc.
+fn csp(ctype: &str, plan_url: &str) -> String {
     if ctype == "text/html" {
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+        let plan = if plan_url.is_empty() { String::new() } else { format!("; connect-src 'self' {plan_url}") };
+        format!("default-src 'self'; style-src 'self' 'unsafe-inline'{plan}; frame-ancestors 'none'")
     } else {
-        "default-src 'self'; frame-ancestors 'none'"
+        "default-src 'self'; frame-ancestors 'none'".to_string()
     }
 }
 
 fn respond(r: Request, code: u16, body: Vec<u8>, ctype: &str, cache: &str) {
+    respond_csp(r, code, body, ctype, cache, "")
+}
+
+fn respond_csp(r: Request, code: u16, body: Vec<u8>, ctype: &str, cache: &str, plan_url: &str) {
     let h = |k: &str, v: &str| Header::from_bytes(k, v).unwrap();
     let full = if ctype.starts_with("image/") && ctype != "image/svg+xml" { ctype.to_string() } else { format!("{ctype}; charset=utf-8") };
     let _ = r.respond(
@@ -340,7 +647,7 @@ fn respond(r: Request, code: u16, body: Vec<u8>, ctype: &str, cache: &str) {
             .with_header(h("Cache-Control", cache))
             .with_header(h("X-Content-Type-Options", "nosniff"))
             .with_header(h("Referrer-Policy", "no-referrer"))
-            .with_header(h("Content-Security-Policy", csp(ctype))),
+            .with_header(h("Content-Security-Policy", &csp(ctype, plan_url))),
     );
 }
 
@@ -361,7 +668,7 @@ fn handle(cfg: &'static Config, r: Request) {
     let repo = || param(&query, "repo").and_then(|n| cfg.repos.iter().find(|r| r.name == n));
     let file = param(&query, "path").unwrap_or_default();
     match path.as_str() {
-        "/" => fixed(r, INDEX, "text/html"),
+        "/" => respond_csp(r, 200, INDEX.as_bytes().to_vec(), "text/html", "no-cache", &cfg.plan_url),
         "/doc.js" => fixed(r, JS, "text/javascript"),
         "/doc.css" => fixed(r, CSS, "text/css"),
         "/icon.svg" => fixed(r, ICON, "image/svg+xml"),
@@ -374,6 +681,19 @@ fn handle(cfg: &'static Config, r: Request) {
                 reply(r, 200, json!({ "archived": archived(&file, &t), "title": t, "html": render(&md), "ste": ste(&md) }))
             }
             None => reply(r, 404, json!({ "error": "no such doc" })),
+        },
+        "/api/map" => match repo() {
+            Some(rp) => {
+                let mut m = code_map(rp);
+                m["summaries"] = summaries(cfg, rp);
+                reply(r, 200, m)
+            }
+            None => reply(r, 404, json!({ "error": "no such repository" })),
+        },
+        "/api/code" => match repo().map(|rp| code_text(rp, &file)) {
+            Some(Ok(text)) => reply(r, 200, json!({ "path": file, "text": text })),
+            Some(Err("no such file")) | None => reply(r, 404, json!({ "error": "no such file" })),
+            Some(Err(why)) => reply(r, 403, json!({ "error": why })),
         },
         "/raw" => match repo().and_then(|rp| read(rp, &file, &IMAGES)) {
             Some(bytes) => {
@@ -410,7 +730,7 @@ mod tests {
         fs::write(root.join("docs/img/x.png"), [1u8, 2, 3]).unwrap();
         fs::write(root.join(".claude/skill.md"), "# hidden\n").unwrap();
         fs::write(root.join("secret.txt"), "no").unwrap();
-        Repo { name: "iac".into(), title: "iac".into(), path: root }
+        Repo { name: "iac".into(), title: "iac".into(), path: root, project: String::new(), edit_url: String::new() }
     }
 
     #[test]
@@ -461,7 +781,7 @@ mod tests {
     #[test]
     fn search_ignores_case() {
         let r = repo("search");
-        let cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], plan_url: String::new(), ticket_keys: vec![], repos: vec![r] };
+        let cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], plan_url: String::new(), ticket_keys: vec![], repos: vec![r], summaries_dir: None };
         let found = search(&cfg, "slog");
         assert_eq!(found["total"], 1);
         assert_eq!(found["docs"][0]["title"], "Stockage");
@@ -481,6 +801,159 @@ mod tests {
     }
 
     #[test]
+    fn code_map_links_files() {
+        let root = std::env::temp_dir().join(format!("cairn-doc-test-{}-map", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let put = |p: &str, s: &str| {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, s).unwrap();
+        };
+        put("web/tsconfig.json", "{}");
+        put("web/src/app/page.tsx", "import { A } from \"@/lib/a\";\nimport x from './b';\nimport React from \"react\";\n");
+        put("web/src/app/b.ts", "export const b = 1;\n");
+        put("web/src/lib/a.ts", "const c = require(\"../../../../outside\");\n// Array.from(\"../app/b\")\n");
+        put("back/src/pkg/__init__.py", "");
+        put("back/src/pkg/models/enums.py", "X = 1\n");
+        put("back/src/pkg/api.py", "from pkg.models.enums import X\nfrom . import y\nimport os, pkg.models\nfrom .models import enums\n");
+        put("back/src/pkg/jobs.py", "from . import worker, nothing  # see api, models\nfrom pkg import (\n    api,  # the routes\n    models,\n)\n");
+        put("back/src/pkg/core/__init__.py", "user = 1\n");
+        put("back/src/core/user.py", "");
+        put("back/src/pkg/views.py", "from core import user\n");
+        put("back/src/pkg/worker.py", "");
+        put("back/tests/test_api.py", "from pkg.api import run\nfrom pkg.models import enums\n");
+        put("rs/Cargo.toml", "");
+        put("rs/src/main.rs", "mod calc;\npub mod api;\nuse crate::calc::round_to;\n");
+        put("rs/src/calc.rs", "");
+        put("rs/src/api/mod.rs", "mod routes;\nuse crate::calc::{a, b};\n");
+        put("rs/src/api/routes.rs", "use crate::api::Thing;\n");
+        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new() };
+        let m = code_map(&r);
+        let files = m["files"].as_array().unwrap();
+        let deps = |p: &str| -> Vec<String> {
+            let f = files.iter().find(|f| f["path"] == p).unwrap_or_else(|| panic!("{p}"));
+            f["deps"].as_array().unwrap().iter().map(|i| files[i.as_u64().unwrap() as usize]["path"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(deps("web/src/app/page.tsx"), ["web/src/app/b.ts", "web/src/lib/a.ts"]);
+        assert!(deps("web/src/lib/a.ts").is_empty());
+        // `from . import y`: y is no file, so the package (__init__.py)
+        assert_eq!(deps("back/src/pkg/api.py"), ["back/src/pkg/__init__.py", "back/src/pkg/models/enums.py"]);
+        // a submodule by its name, also in a multi-line import; a comment is no name
+        assert_eq!(deps("back/src/pkg/jobs.py"), ["back/src/pkg/__init__.py", "back/src/pkg/api.py", "back/src/pkg/worker.py"]);
+        // the nearest root wins: pkg/core (a package that defines user), not core/user.py higher up
+        assert_eq!(deps("back/src/pkg/views.py"), ["back/src/pkg/core/__init__.py"]);
+        // tests/ beside src/: the package found in src/
+        assert_eq!(deps("back/tests/test_api.py"), ["back/src/pkg/api.py", "back/src/pkg/models/enums.py"]);
+        assert_eq!(deps("rs/src/main.rs"), ["rs/src/api/mod.rs", "rs/src/calc.rs"]);
+        assert_eq!(deps("rs/src/api/mod.rs"), ["rs/src/api/routes.rs", "rs/src/calc.rs"]);
+        assert_eq!(deps("rs/src/api/routes.rs"), ["rs/src/api/mod.rs"]);
+        assert_eq!(files.iter().find(|f| f["path"] == "rs/src/main.rs").unwrap()["lines"], 3);
+        assert!(files.iter().all(|f| f["path"] != "web/tsconfig.json"));
+        assert_eq!(norm("a/../../b"), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn code_text_refuses_secrets() {
+        let root = std::env::temp_dir().join(format!("cairn-doc-test-{}-code", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let put = |p: &str, s: &str| {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, s).unwrap();
+        };
+        put("src/main.rs", "fn main() {}\n");
+        put("group_vars/all/secrets.sops.yml", "a: 1\n");
+        put("deploy/key.sh", "cat <<EOF\n-----BEGIN OPENSSH PRIVATE KEY-----\nEOF\n");   // pragma: allowlist secret
+        put("deploy/pgp.sh", "-----BEGIN PGP PRIVATE KEY BLOCK-----\n");   // pragma: allowlist secret
+        put("deploy/vars.yml", "pw: ENC[AES256_GCM,data:x]\n");   // pragma: allowlist secret
+        put("notes.md", "# notes\n");
+        put("big.py", &"x = 1\n".repeat(MAX_CODE_BYTES / 6 + 10));
+        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new() };
+        assert_eq!(code_text(&r, "src/main.rs").as_deref(), Ok("fn main() {}\n"));
+        assert_eq!(code_text(&r, "group_vars/all/secrets.sops.yml"), Err("secret"));
+        assert_eq!(code_text(&r, "deploy/key.sh"), Err("secret"));
+        assert_eq!(code_text(&r, "deploy/vars.yml"), Err("secret"));
+        assert_eq!(code_text(&r, "deploy/pgp.sh"), Err("secret"));
+        assert_eq!(code_text(&r, "notes.md"), Err("no such file"));   // not a file of the map
+        assert_eq!(code_text(&r, "../etc/passwd"), Err("secret"));
+        assert_eq!(code_text(&r, "../etc/hosts"), Err("no such file"));
+        assert_eq!(code_text(&r, "big.py"), Err("too big"));
+        assert!(plain_url("https://forge.example.org/o/r/_edit/main/"));
+        assert!(!plain_url("javascript:alert(1)"));
+        assert!(!plain_url("https://x\" onmouseover=\"y"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn code_map_links_ansible_and_tofu() {
+        let root = std::env::temp_dir().join(format!("cairn-doc-test-{}-ansible", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let put = |p: &str, s: &str| {
+            let f = root.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, s).unwrap();
+        };
+        put("ansible/playbooks/site.yml", "- name: DNS
+  import_playbook: dns.yml
+
+- name: Docker
+  hosts: all
+  roles:
+    - docker
+    # a comment
+    - role: ntfy
+      vars: { a: 1 }
+    - { role: kuma, tags: k }
+  tasks:
+    - name: More
+      ansible.builtin.include_tasks: tasks/more.yml
+    - name: Dynamic
+      ansible.builtin.include_role:
+        name: \"{{ which }}\"
+    - name: Static
+      ansible.builtin.include_role:
+        name: ntfy
+");
+        put("ansible/playbooks/dns.yml", "- hosts: all
+  roles: # the base
+  - docker # with dockge
+  tasks: []
+");
+        put("ansible/playbooks/tasks/more.yml", "- debug: {}
+");
+        put("ansible/roles/docker/tasks/main.yml", "- import_tasks: dockge.yml
+");
+        put("ansible/roles/docker/tasks/dockge.yml", "");
+        put("ansible/roles/ntfy/tasks/main.yml", "");
+        put("ansible/roles/kuma/defaults/main.yml", "");
+        put("ansible/roles/kuma/meta/main.yml", "dependencies:
+  - role: docker
+");
+        put("tofu/main.tf", "module \"fw\" {
+  source = \"./modules/fw\" # firewall
+}
+resource \"x\" \"y\" {
+  source = \"0.0.0.0/0\"
+}
+");
+        put("tofu/modules/fw/main.tf", "");
+        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new() };
+        let m = code_map(&r);
+        let files = m["files"].as_array().unwrap();
+        let deps = |p: &str| -> Vec<String> {
+            let f = files.iter().find(|f| f["path"] == p).unwrap_or_else(|| panic!("{p}"));
+            f["deps"].as_array().unwrap().iter().map(|i| files[i.as_u64().unwrap() as usize]["path"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(deps("ansible/playbooks/site.yml"), ["ansible/playbooks/dns.yml", "ansible/playbooks/tasks/more.yml", "ansible/roles/docker/tasks/main.yml", "ansible/roles/kuma/meta/main.yml", "ansible/roles/ntfy/tasks/main.yml"]);
+        assert_eq!(deps("ansible/playbooks/dns.yml"), ["ansible/roles/docker/tasks/main.yml"]);
+        assert_eq!(deps("ansible/roles/docker/tasks/main.yml"), ["ansible/roles/docker/tasks/dockge.yml"]);
+        assert_eq!(deps("ansible/roles/kuma/meta/main.yml"), ["ansible/roles/docker/tasks/main.yml"]);
+        assert_eq!(deps("tofu/main.tf"), ["tofu/modules/fw/main.tf"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn query_is_decoded() {
         assert_eq!(param("repo=iac&path=docs%2F01-a.md", "path").unwrap(), "docs/01-a.md");
         assert_eq!(param("q=c%C3%A2ble+r%C3%A9seau", "q").unwrap(), "câble réseau");
@@ -494,6 +967,20 @@ mod tests {
         let cfg = config(&json!({ "trusted_proxies": ["127.0.0.1"], "plan_url": "https://plan.example.org/", "repos": [{ "name": "iac", "path": "/srv/iac" }] }));
         assert_eq!(cfg.plan_url, "https://plan.example.org");
         assert_eq!(cfg.repos[0].title, "iac");
+        assert_eq!(cfg.repos[0].project, "");
+        assert!(csp("text/html", &cfg.plan_url).contains("connect-src 'self' https://plan.example.org;"));
+        assert!(!csp("text/html", "").contains("connect-src") && !csp("text/javascript", &cfg.plan_url).contains("connect-src"));
+        let with = config(&json!({ "trusted_proxies": ["127.0.0.1"], "repos": [{ "name": "shop", "path": "/srv/shop", "project": "SHOP" }] }));
+        assert_eq!(with.repos[0].project, "SHOP");
+        assert!(std::panic::catch_unwind(|| config(&json!({ "trusted_proxies": ["127.0.0.1"], "plan_url": "https://p.example.org; script-src *", "repos": [{ "name": "a", "path": "/a" }] }))).is_err());
+        assert!(std::panic::catch_unwind(|| config(&json!({ "trusted_proxies": ["127.0.0.1"], "repos": [{ "name": "a", "path": "/a", "project": "x;y" }] }))).is_err());
+        assert!(cfg.summaries_dir.is_none() && summaries(&cfg, &cfg.repos[0]) == json!({}));
+        let dir = std::env::temp_dir().join(format!("cairn-doc-test-{}-sum", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("iac.json"), r#"{"tofu": {"tree": "ab", "text": "Décrit les invités."}, "x": {"tree": "cd"}}"#).unwrap();
+        let cfg = config(&json!({ "trusted_proxies": ["127.0.0.1"], "summaries_dir": dir.to_str().unwrap(), "repos": [{ "name": "iac", "path": "/srv/iac" }] }));
+        assert_eq!(summaries(&cfg, &cfg.repos[0]), json!({ "tofu": "Décrit les invités." }));
+        fs::remove_dir_all(&dir).unwrap();
         assert!(JS.contains(&MERMAID_PATH[1..]));
     }
 }
