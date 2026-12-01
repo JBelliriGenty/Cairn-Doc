@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.0 — 2026-12-01
+
+- Each answer carries `X-Doc-Version`. A page left open when a new version is
+  deployed reloads itself on the next move (a link, a search): no more Ctrl+F5.
+
+## 0.11.0 — 2026-11-29
+
+- Readers by repository. New key `admin_groups`: its members read every
+  repository. `repos[].groups`: the other groups that read this one. Someone
+  else does not see it at all (menu, search, docs, code map, code, images).
+  Without `admin_groups`, everyone who gets in reads everything, as before.
+
 ## 0.10.0 — 2026-11-27
 
 - A click on a file of a folder (code map) shows its code in the middle of the

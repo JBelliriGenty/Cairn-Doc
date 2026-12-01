@@ -47,6 +47,7 @@ sets `Remote-User` (and `Remote-Groups`), as Cairn Plan does.
 | `listen` | Address and port. Default: `127.0.0.1:9096`. |
 | `trusted_proxies` | Addresses allowed to set the identity. Required. |
 | `require_groups` | If set, the person must be in one of these groups. |
+| `admin_groups` | If set, only its members read every repository; the others read the repositories whose `groups` hold one of theirs. |
 | `plan_url` | Address of Cairn Plan. Empty: ticket keys are not links. |
 | `ticket_keys` | Project keys that are read as tickets. |
 | `repos` | Clones to read: `name` (letters, digits, `-`, `_`), `title`, `path`. |

@@ -21,8 +21,13 @@ let wanted = "";    // words of the search a doc was opened from: shown in that 
 const view = $("#view");
 const plural = (n, one, many) => n + " " + (n > 1 ? many : one);
 
+// The version of the server that sent this script (the first answer), and
+// whether it has been deployed since: the next move reloads the page.
+let BUILT = null, OUTDATED = false;
 async function api(path) {
   const r = await fetch(path, { redirect: "manual" });
+  const v = r.headers.get("X-Doc-Version");
+  if (v) { BUILT = BUILT || v; if (v !== BUILT) OUTDATED = true; }
   // Sign-in lost (session ended at the proxy): the proxy answers with a redirect
   // to its sign-in page, which a background request cannot follow. Reload once.
   if (r.type === "opaqueredirect" || r.status === 401) {
@@ -780,7 +785,11 @@ async function route() {
   }
 }
 
-addEventListener("hashchange", route);
+addEventListener("hashchange", async () => {
+  if (OUTDATED) return location.reload();
+  await route();
+  if (OUTDATED) location.reload();
+});
 $("#search").addEventListener("submit", ev => {
   ev.preventDefault();
   const q = $("#q").value.trim();

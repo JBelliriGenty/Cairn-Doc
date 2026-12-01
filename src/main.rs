@@ -16,7 +16,7 @@ const ICON: &str = include_str!("../www/icon.svg");
 const MERMAID_PATH: &str = "/mermaid-11.12.0.min.js";
 const MERMAID: &str = include_str!("../www/mermaid-11.12.0.min.js");
 
-const KEYS: [&str; 7] = ["listen", "trusted_proxies", "require_groups", "plan_url", "ticket_keys", "repos", "summaries_dir"];
+const KEYS: [&str; 8] = ["listen", "trusted_proxies", "require_groups", "admin_groups", "plan_url", "ticket_keys", "repos", "summaries_dir"];
 const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 /// A sentence longer than this is counted as long (the house rule for an explanation).
 const LONG_SENTENCE: usize = 25;
@@ -34,12 +34,16 @@ struct Repo {
     /// Address of the editor of the forge, the path of a file goes after it
     /// (Forgejo: https://forge/org/repo/_edit/main/). Empty: no "Modifier" link.
     edit_url: String,
+    /// Groups whose members read this repository, besides admin_groups.
+    groups: Vec<String>,
 }
 
 struct Config {
     listen: String,
     trusted_proxies: Vec<String>,
     require_groups: Vec<String>,
+    /// Groups that read every repository. Empty: everyone who gets in reads them all.
+    admin_groups: Vec<String>,
     plan_url: String,
     ticket_keys: Vec<String>,
     repos: Vec<Repo>,
@@ -49,6 +53,14 @@ struct Config {
 
 fn strings(v: &Value, key: &str) -> Vec<String> {
     v[key].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// The repositories this person reads: all of them for admin_groups (or when it is
+/// empty), else those whose groups hold one of theirs.
+fn readable<'a>(cfg: &'a Config, groups: &[String]) -> Vec<&'a Repo> {
+    let has = |list: &[String]| groups.iter().any(|g| list.contains(g));
+    let admin = cfg.admin_groups.is_empty() || has(&cfg.admin_groups);
+    cfg.repos.iter().filter(|r| admin || has(&r.groups)).collect()
 }
 
 /// One plain http(s) address: it goes into the CSP (plan_url) or a link (edit_url).
@@ -72,13 +84,14 @@ fn config(v: &Value) -> Config {
             assert!(project.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()), "repos[].project: a key of Cairn Plan (A-Z, 0-9): {project}");
             let edit_url = r["edit_url"].as_str().unwrap_or("").to_string();
             assert!(edit_url.is_empty() || plain_url(&edit_url), "repos[].edit_url: one http(s) address: {edit_url}");
-            Repo { title: r["title"].as_str().unwrap_or(&name).to_string(), path: PathBuf::from(r["path"].as_str().expect("repos[].path")), name, project, edit_url }
+            Repo { title: r["title"].as_str().unwrap_or(&name).to_string(), path: PathBuf::from(r["path"].as_str().expect("repos[].path")), name, project, edit_url, groups: strings(r, "groups") }
         })
         .collect();
     let cfg = Config {
         listen: v["listen"].as_str().unwrap_or("127.0.0.1:9096").to_string(),
         trusted_proxies: strings(v, "trusted_proxies"),
         require_groups: strings(v, "require_groups"),
+        admin_groups: strings(v, "admin_groups"),
         plan_url: v["plan_url"].as_str().unwrap_or("").trim_end_matches('/').to_string(),
         ticket_keys: strings(v, "ticket_keys"),
         repos,
@@ -241,9 +254,8 @@ fn text_of(repo: &Repo, path: &str) -> Option<String> {
     read(repo, path, &["md"]).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-fn list(cfg: &Config, user: &str) -> Value {
-    let repos: Vec<Value> = cfg
-        .repos
+fn list(cfg: &Config, user: &str, repos: &[&Repo]) -> Value {
+    let repos: Vec<Value> = repos
         .iter()
         .map(|r| {
             let docs: Vec<Value> = files(&r.path, &["md"])
@@ -261,14 +273,14 @@ fn list(cfg: &Config, user: &str) -> Value {
 
 /// Lines that contain the words typed, whatever the case. ponytail: every file is
 /// read at each search (about 3 MB today, a few ms); an index if the docs grow tenfold.
-fn search(cfg: &Config, q: &str) -> Value {
+fn search(repos: &[&Repo], q: &str) -> Value {
     let q = q.trim().to_lowercase();
     let mut docs: Vec<Value> = Vec::new();
     let (mut total, mut more) = (0usize, false);
     if q.chars().count() < 2 {
         return json!({ "docs": docs, "total": 0, "more": false });
     }
-    'all: for r in &cfg.repos {
+    'all: for r in repos {
         for p in files(&r.path, &["md"]) {
             let Ok(bytes) = fs::read(r.path.join(&p)) else { continue };
             let text = String::from_utf8_lossy(&bytes);
@@ -604,8 +616,8 @@ fn header(r: &Request, name: &str) -> String {
     r.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str().trim().to_string()).unwrap_or_default()
 }
 
-/// Who is asking, as told by a trusted proxy. None: not allowed in.
-fn user(cfg: &Config, r: &Request) -> Option<String> {
+/// Who is asking and their groups, as told by a trusted proxy. None: not allowed in.
+fn user(cfg: &Config, r: &Request) -> Option<(String, Vec<String>)> {
     let ip = r.remote_addr()?.ip().to_string();
     if !cfg.trusted_proxies.contains(&ip) {
         return None;
@@ -614,11 +626,11 @@ fn user(cfg: &Config, r: &Request) -> Option<String> {
     if login.is_empty() || login.len() > 64 || !login.chars().all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c)) {
         return None;
     }
-    let groups = header(r, "Remote-Groups");
-    if !cfg.require_groups.is_empty() && !groups.split(',').any(|g| cfg.require_groups.iter().any(|w| w == g.trim())) {
+    let groups: Vec<String> = header(r, "Remote-Groups").split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect();
+    if !cfg.require_groups.is_empty() && !groups.iter().any(|g| cfg.require_groups.contains(g)) {
         return None;
     }
-    Some(login)
+    Some((login, groups))
 }
 
 // The page alone gets `style-src 'unsafe-inline'`: Mermaid puts a <style> element and
@@ -647,6 +659,8 @@ fn respond_csp(r: Request, code: u16, body: Vec<u8>, ctype: &str, cache: &str, p
             .with_header(h("Cache-Control", cache))
             .with_header(h("X-Content-Type-Options", "nosniff"))
             .with_header(h("Referrer-Policy", "no-referrer"))
+            // the page compares it with the version that sent its script: a new one reloads it
+            .with_header(h("X-Doc-Version", env!("CARGO_PKG_VERSION")))
             .with_header(h("Content-Security-Policy", &csp(ctype, plan_url))),
     );
 }
@@ -661,11 +675,12 @@ fn handle(cfg: &'static Config, r: Request) {
     if path == "/healthz" {
         return respond(r, 200, b"ok".to_vec(), "text/plain", "no-store");
     }
-    let Some(login) = user(cfg, &r) else {
+    let Some((login, groups)) = user(cfg, &r) else {
         return reply(r, 403, json!({ "error": "not signed in" }));
     };
+    let mine = readable(cfg, &groups);
     let fixed = |r: Request, body: &str, ctype: &str| respond(r, 200, body.as_bytes().to_vec(), ctype, "no-cache");
-    let repo = || param(&query, "repo").and_then(|n| cfg.repos.iter().find(|r| r.name == n));
+    let repo = || param(&query, "repo").and_then(|n| mine.iter().copied().find(|r| r.name == n));
     let file = param(&query, "path").unwrap_or_default();
     match path.as_str() {
         "/" => respond_csp(r, 200, INDEX.as_bytes().to_vec(), "text/html", "no-cache", &cfg.plan_url),
@@ -673,8 +688,8 @@ fn handle(cfg: &'static Config, r: Request) {
         "/doc.css" => fixed(r, CSS, "text/css"),
         "/icon.svg" => fixed(r, ICON, "image/svg+xml"),
         MERMAID_PATH => respond(r, 200, MERMAID.as_bytes().to_vec(), "text/javascript", "public, max-age=31536000, immutable"),
-        "/api/docs" => reply(r, 200, list(cfg, &login)),
-        "/api/search" => reply(r, 200, search(cfg, &param(&query, "q").unwrap_or_default())),
+        "/api/docs" => reply(r, 200, list(cfg, &login, &mine)),
+        "/api/search" => reply(r, 200, search(&mine, &param(&query, "q").unwrap_or_default())),
         "/api/doc" => match repo().and_then(|rp| text_of(rp, &file)) {
             Some(md) => {
                 let t = title(&md, &file);
@@ -730,7 +745,7 @@ mod tests {
         fs::write(root.join("docs/img/x.png"), [1u8, 2, 3]).unwrap();
         fs::write(root.join(".claude/skill.md"), "# hidden\n").unwrap();
         fs::write(root.join("secret.txt"), "no").unwrap();
-        Repo { name: "iac".into(), title: "iac".into(), path: root, project: String::new(), edit_url: String::new() }
+        Repo { name: "iac".into(), title: "iac".into(), path: root, project: String::new(), edit_url: String::new(), groups: vec![] }
     }
 
     #[test]
@@ -779,15 +794,29 @@ mod tests {
     }
 
     #[test]
+    fn repositories_by_group() {
+        let r = |name: &str, groups: &[&str]| Repo { name: name.into(), title: name.into(), path: PathBuf::new(), project: String::new(), edit_url: String::new(), groups: groups.iter().map(|g| g.to_string()).collect() };
+        let mut cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], admin_groups: vec!["admins".into()], plan_url: String::new(), ticket_keys: vec![], repos: vec![r("infra", &[]), r("app", &["app-readers"]), r("site", &["site-readers"])], summaries_dir: None };
+        let names = |cfg: &Config, groups: &[&str]| readable(cfg, &groups.iter().map(|g| g.to_string()).collect::<Vec<_>>()).iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&cfg, &["admins"]), ["infra", "app", "site"]);
+        assert_eq!(names(&cfg, &["app-readers", "other"]), ["app"]);
+        assert!(names(&cfg, &["other"]).is_empty());
+        assert!(names(&cfg, &[]).is_empty());
+        cfg.admin_groups.clear();   // no admin_groups: as before 0.11.0, everyone reads everything
+        assert_eq!(names(&cfg, &[]).len(), 3);
+    }
+
+    #[test]
     fn search_ignores_case() {
         let r = repo("search");
-        let cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], plan_url: String::new(), ticket_keys: vec![], repos: vec![r], summaries_dir: None };
-        let found = search(&cfg, "slog");
+        let cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], admin_groups: vec![], plan_url: String::new(), ticket_keys: vec![], repos: vec![r], summaries_dir: None };
+        let all = readable(&cfg, &[]);
+        let found = search(&all, "slog");
         assert_eq!(found["total"], 1);
         assert_eq!(found["docs"][0]["title"], "Stockage");
         assert_eq!(found["docs"][0]["hits"][0]["line"], 3);
-        assert_eq!(search(&cfg, "s")["total"], 0);
-        assert_eq!(search(&cfg, "absent")["total"], 0);
+        assert_eq!(search(&all, "s")["total"], 0);
+        assert_eq!(search(&all, "absent")["total"], 0);
         fs::remove_dir_all(&cfg.repos[0].path).unwrap();
     }
 
@@ -827,7 +856,7 @@ mod tests {
         put("rs/src/calc.rs", "");
         put("rs/src/api/mod.rs", "mod routes;\nuse crate::calc::{a, b};\n");
         put("rs/src/api/routes.rs", "use crate::api::Thing;\n");
-        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new() };
+        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new(), groups: vec![] };
         let m = code_map(&r);
         let files = m["files"].as_array().unwrap();
         let deps = |p: &str| -> Vec<String> {
@@ -869,7 +898,7 @@ mod tests {
         put("deploy/vars.yml", "pw: ENC[AES256_GCM,data:x]\n");   // pragma: allowlist secret
         put("notes.md", "# notes\n");
         put("big.py", &"x = 1\n".repeat(MAX_CODE_BYTES / 6 + 10));
-        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new() };
+        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new(), groups: vec![] };
         assert_eq!(code_text(&r, "src/main.rs").as_deref(), Ok("fn main() {}\n"));
         assert_eq!(code_text(&r, "group_vars/all/secrets.sops.yml"), Err("secret"));
         assert_eq!(code_text(&r, "deploy/key.sh"), Err("secret"));
@@ -938,7 +967,7 @@ resource \"x\" \"y\" {
 }
 ");
         put("tofu/modules/fw/main.tf", "");
-        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new() };
+        let r = Repo { name: "t".into(), title: "t".into(), path: root.clone(), project: String::new(), edit_url: String::new(), groups: vec![] };
         let m = code_map(&r);
         let files = m["files"].as_array().unwrap();
         let deps = |p: &str| -> Vec<String> {

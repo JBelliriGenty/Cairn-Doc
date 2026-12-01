@@ -11,13 +11,14 @@ database, no cache on disk.
 {
   "listen": "10.0.0.5:9096",
   "trusted_proxies": ["10.0.0.2"],
-  "require_groups": ["doc-users"],
+  "require_groups": ["doc-admins", "shop-readers"],
+  "admin_groups": ["doc-admins"],
   "plan_url": "https://plan.example.org",
   "ticket_keys": ["SHOP", "WEB"],
   "repos": [
     { "name": "infra", "title": "Infrastructure", "path": "/repos/infra",
       "edit_url": "https://git.example.org/ops/infra/_edit/main/" },
-    { "name": "shop", "title": "Shop", "path": "/repos/shop" }
+    { "name": "shop", "title": "Shop", "path": "/repos/shop", "groups": ["shop-readers"] }
   ]
 }
 ```
@@ -27,9 +28,10 @@ database, no cache on disk.
 | `listen` | `127.0.0.1:9096` | Address and port, plain HTTP. TLS is the proxy's job. |
 | `trusted_proxies` | none, required | IP addresses of the reverse proxies whose identity headers are believed. A request from any other address is refused (403), whatever its headers. |
 | `require_groups` | `[]` | If not empty, only people in one of these groups (header `Remote-Groups`) get in. |
+| `admin_groups` | `[]` | People in one of these groups read every repository. Others read only the repositories whose `groups` hold one of theirs. Empty: everyone who gets in reads every repository. |
 | `plan_url` | empty | Address of a [Cairn Plan](https://github.com/JBelliriGenty/Cairn-Plan). Empty: ticket keys are plain text. |
 | `ticket_keys` | `[]` | Project keys read as tickets: `SHOP-51` becomes a link to `<plan_url>/#/t/SHOP-51`. |
-| `repos` | none | The clones to read. Each one has a `name` (letters, digits, `-`, `_`), a `title` and a `path`, and may have a `project`: the key of its Cairn Plan project (A-Z, 0-9). The docs of that repository then show the tickets of that project only. It may also have an `edit_url`: the address of the editor of the forge, the path of a file goes after it (Forgejo or Gitea: `https://<forge>/<org>/<repo>/_edit/<branch>/`; GitHub: `https://github.com/<org>/<repo>/edit/<branch>/`). The code view then shows a « Modifier » link. |
+| `repos` | none | The clones to read. Each one has a `name` (letters, digits, `-`, `_`), a `title` and a `path`, and may have a `project`: the key of its Cairn Plan project (A-Z, 0-9). The docs of that repository then show the tickets of that project only. It may also have an `edit_url`: the address of the editor of the forge, the path of a file goes after it (Forgejo or Gitea: `https://<forge>/<org>/<repo>/_edit/<branch>/`; GitHub: `https://github.com/<org>/<repo>/edit/<branch>/`). The code view then shows a « Modifier » link. It may also have `groups`: people in one of these groups read it, besides `admin_groups`. A repository someone cannot read is absent from the menu, the search, the code map and the files, as if it did not exist. |
 
 An unknown key stops the tool at start, with the key named.
 
