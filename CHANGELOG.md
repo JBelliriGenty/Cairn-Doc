@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.14.0 — 2026-12-11
+
+- The search also reads the machine translations. Such a result says
+  « EN (auto) » and opens the doc in that language.
+- The sentence of a folder (code map) in French or English: the summaries file
+  may hold `"en"` beside `"text"`, `/api/map?lang=en` gives it (the French one
+  when it is missing). The map has a FR | EN switch, same choice as the docs.
+
+## 0.13.0 — 2026-12-10
+
+- A doc in two languages. `x.md` and its siblings `x.fr.md`, `x.en.md` are one
+  doc, with one entry in the menu (the French version first). `x.md` has the
+  language its sibling lacks: with `x.en.md` it is French, with `x.fr.md`
+  (a common way upstream) it is English.
+- The page opens a doc in French, with a FR | EN switch when the doc has both.
+  The choice is kept in the browser. A missing language shows the doc as it
+  is, with a note.
+- New key `translations_dir`: machine translations of the docs written in one
+  language (`<dir>/<repo>.json` and `<dir>/<repo>/<path>.<lang>.md`, written by
+  `summarize.py --translate`). Shown with « (auto) » and a note; a version
+  written by hand always comes first.
+- A search result says the language of its file.
+
 ## 0.12.0 — 2026-12-01
 
 - Each answer carries `X-Doc-Version`. A page left open when a new version is

@@ -19,6 +19,11 @@ One binary, no database, read-only.
   (files over 512 KiB and files that look secret are never shown). With
   `summaries_dir`, one sentence per folder is shown, read from
   `<summaries_dir>/<repo>.json` (`{"folder": {"text": "..."}}`).
+- Shows a doc in French or English: `x.md` with `x.en.md` (or `x.fr.md`) is
+  one doc with a FR | EN switch, French first. With `translations_dir`, a doc
+  written in one language also gets its machine translation, read from
+  `<translations_dir>/<repo>.json` (`{"path": {"from": "fr", "to": "en"}}`)
+  and `<translations_dir>/<repo>/<path>.<to>.md`.
 
 ## Sign-in
 

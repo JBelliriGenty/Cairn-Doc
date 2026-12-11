@@ -16,7 +16,9 @@ const ICON: &str = include_str!("../www/icon.svg");
 const MERMAID_PATH: &str = "/mermaid-11.12.0.min.js";
 const MERMAID: &str = include_str!("../www/mermaid-11.12.0.min.js");
 
-const KEYS: [&str; 8] = ["listen", "trusted_proxies", "require_groups", "admin_groups", "plan_url", "ticket_keys", "repos", "summaries_dir"];
+const KEYS: [&str; 9] = ["listen", "trusted_proxies", "require_groups", "admin_groups", "plan_url", "ticket_keys", "repos", "summaries_dir", "translations_dir"];
+/// Languages of a doc: `x.md` and its siblings `x.fr.md`, `x.en.md` are one doc.
+const LANGS: [&str; 2] = ["fr", "en"];
 const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 /// A sentence longer than this is counted as long (the house rule for an explanation).
 const LONG_SENTENCE: usize = 25;
@@ -49,6 +51,9 @@ struct Config {
     repos: Vec<Repo>,
     /// Folder of <repo>.json written by summarize.py: one sentence per folder of code.
     summaries_dir: Option<PathBuf>,
+    /// Folder of <repo>.json and <repo>/<path>.<lang>.md written by summarize.py:
+    /// machine translations of the docs that have one language only.
+    translations_dir: Option<PathBuf>,
 }
 
 fn strings(v: &Value, key: &str) -> Vec<String> {
@@ -96,6 +101,7 @@ fn config(v: &Value) -> Config {
         ticket_keys: strings(v, "ticket_keys"),
         repos,
         summaries_dir: v["summaries_dir"].as_str().map(PathBuf::from),
+        translations_dir: v["translations_dir"].as_str().map(PathBuf::from),
     };
     assert!(!cfg.trusted_proxies.is_empty(), "trusted_proxies is empty: nobody could sign in");
     // plan_url goes into the CSP of the page (connect-src): one plain address, nothing more
@@ -151,6 +157,98 @@ fn title(text: &str, path: &str) -> String {
 fn archived(path: &str, title: &str) -> bool {
     let t = title.to_lowercase();
     path.ends_with("-journal.md") || ["archivé", "arrêté le", "démonté", "abandonné"].iter().any(|w| t.contains(w))
+}
+
+/// "docs/a.en.md" -> ("docs/a.md", Some("en")); any other path -> (path, None).
+fn split_lang(p: &str) -> (String, Option<&'static str>) {
+    for l in LANGS {
+        if let Some(stem) = p.strip_suffix(&format!(".{l}.md")) {
+            return (format!("{stem}.md"), Some(l));
+        }
+    }
+    (p.to_string(), None)
+}
+
+/// The written versions of the doc of `path`, among the listed files: (language, file),
+/// and the file whose language is unknown. `x.md` has the language its siblings lack
+/// (README.md + README.fr.md, a common way upstream: README.md is English; ours: x.md + x.en.md,
+/// so x.md is French). Alone, its language is unknown here: summarize.py finds it.
+fn versions(all: &[String], path: &str) -> (Vec<(&'static str, String)>, Option<String>) {
+    let (base, _) = split_lang(path);
+    let stem = base.strip_suffix(".md").unwrap_or(&base);
+    let mut known: Vec<(&'static str, String)> = LANGS.iter()
+        .map(|l| (*l, format!("{stem}.{l}.md")))
+        .filter(|(_, p)| all.contains(p))
+        .collect();
+    let mut alone = None;
+    if all.contains(&base) {
+        match LANGS.into_iter().find(|l| !known.iter().any(|(k, _)| k == l)) {
+            Some(l) if !known.is_empty() => known.push((l, base)),
+            _ if known.is_empty() => alone = Some(base),
+            _ => {}   // x.md beside x.fr.md and x.en.md: shown only from its own link
+        }
+    }
+    known.sort_by_key(|(l, _)| LANGS.iter().position(|x| x == l));
+    (known, alone)
+}
+
+/// The file shown in the menu for the doc of `path`: its French version, else its
+/// only version.
+fn primary(all: &[String], path: &str) -> String {
+    let (known, alone) = versions(all, path);
+    known.into_iter().map(|(_, p)| p).next().or(alone).unwrap_or_else(|| path.to_string())
+}
+
+/// The machine translation of a doc with one language: (from, to, text). Written by
+/// summarize.py in <translations_dir>/<repo>.json and <repo>/<path>.<to>.md. `path`
+/// is a listed file of the repository (checked by the caller): no way out of the folder.
+fn translation(cfg: &Config, repo: &Repo, path: &str) -> Option<(&'static str, &'static str, String)> {
+    let dir = cfg.translations_dir.as_ref()?;
+    let index: Value = serde_json::from_slice(&fs::read(dir.join(format!("{}.json", repo.name))).ok()?).ok()?;
+    let e = &index[path];
+    let from = LANGS.into_iter().find(|l| e["from"] == *l)?;
+    let to = LANGS.into_iter().find(|l| e["to"] == *l && *l != from)?;
+    let text = fs::read_to_string(dir.join(&repo.name).join(format!("{path}.{to}.md"))).ok()?;
+    Some((from, to, text))
+}
+
+/// The doc of `path`, in `lang` when it has that version (written, else translated by
+/// machine), else as it is with `missing` set. `langs`: each language and how it exists.
+fn doc(cfg: &Config, repo: &Repo, path: &str, lang: Option<&str>) -> Option<Value> {
+    let all = files(&repo.path, &["md"]);
+    if !all.iter().any(|f| f == path) {
+        return None;
+    }
+    let (known, alone) = versions(&all, path);
+    let mut langs = serde_json::Map::new();
+    for (l, _) in &known {
+        langs.insert(l.to_string(), json!("hand"));
+    }
+    let auto = alone.as_ref().and_then(|a| translation(cfg, repo, a));
+    if let Some((from, to, _)) = &auto {
+        langs.insert(from.to_string(), json!("hand"));
+        langs.insert(to.to_string(), json!("auto"));
+    }
+    let lang_of = |p: &str| known.iter().find(|(_, k)| k == p).map(|(l, _)| *l).or(auto.as_ref().map(|a| a.0));
+    let (mut shown, mut machine, mut missing) = (path.to_string(), None, false);
+    if let Some(want) = lang {
+        if let Some((_, p)) = known.iter().find(|(l, _)| *l == want) {
+            shown = p.clone();
+        } else if let Some((_, to, text)) = auto.as_ref().filter(|a| a.1 == want) {
+            machine = Some((*to, text.clone()));
+        } else {
+            // a doc in one language, asked in that language, is not missing anything
+            missing = lang_of(&shown).is_none_or(|l| l != want);
+        }
+    }
+    let auto_shown = machine.is_some();
+    let (md, shown_lang) = match machine {
+        Some((to, text)) => (text, Some(to)),
+        None => (text_of(repo, &shown)?, lang_of(&shown)),
+    };
+    let t = title(&md, &shown);
+    Some(json!({ "archived": archived(&shown, &t), "title": t, "html": render(&md), "ste": ste(&md),
+                 "path": shown, "lang": shown_lang, "langs": langs, "auto": auto_shown, "missing": missing }))
 }
 
 fn is_br(s: &str) -> bool {
@@ -258,8 +356,11 @@ fn list(cfg: &Config, user: &str, repos: &[&Repo]) -> Value {
     let repos: Vec<Value> = repos
         .iter()
         .map(|r| {
-            let docs: Vec<Value> = files(&r.path, &["md"])
-                .into_iter()
+            let all = files(&r.path, &["md"]);
+            // one entry per doc: its other languages are reached from the doc itself
+            let docs: Vec<Value> = all
+                .iter()
+                .filter(|p| primary(&all, p) == **p)
                 .map(|p| {
                     let t = fs::read(r.path.join(&p)).map(|b| title(&String::from_utf8_lossy(&b), &p)).unwrap_or_else(|_| p.clone());
                     json!({ "archived": archived(&p, &t), "path": p, "title": t })
@@ -271,9 +372,10 @@ fn list(cfg: &Config, user: &str, repos: &[&Repo]) -> Value {
     json!({ "user": user, "version": env!("CARGO_PKG_VERSION"), "plan_url": cfg.plan_url, "ticket_keys": cfg.ticket_keys, "repos": repos })
 }
 
-/// Lines that contain the words typed, whatever the case. ponytail: every file is
-/// read at each search (about 3 MB today, a few ms); an index if the docs grow tenfold.
-fn search(repos: &[&Repo], q: &str) -> Value {
+/// Lines that contain the words typed, whatever the case, in the docs written by hand
+/// and in their machine translations. ponytail: every file is read at each search
+/// (about 3 MB today, a few ms); an index if the docs grow tenfold.
+fn search(cfg: &Config, repos: &[&Repo], q: &str) -> Value {
     let q = q.trim().to_lowercase();
     let mut docs: Vec<Value> = Vec::new();
     let (mut total, mut more) = (0usize, false);
@@ -281,9 +383,20 @@ fn search(repos: &[&Repo], q: &str) -> Value {
         return json!({ "docs": docs, "total": 0, "more": false });
     }
     'all: for r in repos {
-        for p in files(&r.path, &["md"]) {
-            let Ok(bytes) = fs::read(r.path.join(&p)) else { continue };
-            let text = String::from_utf8_lossy(&bytes);
+        let all = files(&r.path, &["md"]);
+        // (path, text, language, by machine): the files, then the translations
+        let mut texts: Vec<(String, String, Option<&'static str>, bool)> = all
+            .iter()
+            .filter_map(|p| {
+                let bytes = fs::read(r.path.join(p)).ok()?;
+                // the language of the file, when it is known without the translations
+                let lang = versions(&all, p).0.into_iter().find(|(_, k)| k == p).map(|(l, _)| l);
+                Some((p.clone(), String::from_utf8_lossy(&bytes).into_owned(), lang, false))
+            })
+            .collect();
+        texts.extend(all.iter().filter(|p| versions(&all, p).1.as_ref() == Some(*p))
+            .filter_map(|p| translation(cfg, r, p).map(|(_, to, text)| (p.clone(), text, Some(to), true))));
+        for (p, text, lang, auto) in &texts {
             let hits: Vec<Value> = text
                 .lines()
                 .enumerate()
@@ -298,8 +411,8 @@ fn search(repos: &[&Repo], q: &str) -> Value {
                 break 'all;
             }
             total += hits.len();
-            let t = title(&text, &p);
-            docs.push(json!({ "repo": r.name, "path": p, "archived": archived(&p, &t), "title": t, "hits": hits }));
+            let t = title(text, p);
+            docs.push(json!({ "repo": r.name, "path": p, "archived": archived(p, &t), "title": t, "lang": lang, "auto": auto, "hits": hits }));
         }
     }
     // the docs up to date first, the archives after (stable: repository order kept)
@@ -578,11 +691,13 @@ fn code_text(repo: &Repo, path: &str) -> Result<String, &'static str> {
 
 /// The sentence of each folder, from <summaries_dir>/<repo>.json. The name of a
 /// repository is checked at start (letters, digits, - and _): no path from outside.
-fn summaries(cfg: &Config, repo: &Repo) -> Value {
+/// "en": the English sentence when there is one, else the French one.
+fn summaries(cfg: &Config, repo: &Repo, lang: &str) -> Value {
     let Some(dir) = &cfg.summaries_dir else { return json!({}) };
     let v: Value = fs::read(dir.join(format!("{}.json", repo.name))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let key = if lang == "en" { "en" } else { "text" };
     let out: serde_json::Map<String, Value> = v.as_object().into_iter().flatten()
-        .filter_map(|(k, e)| e["text"].as_str().map(|t| (k.clone(), json!(t))))
+        .filter_map(|(k, e)| e[key].as_str().filter(|t| !t.is_empty()).or(e["text"].as_str()).map(|t| (k.clone(), json!(t))))
         .collect();
     Value::Object(out)
 }
@@ -689,18 +804,15 @@ fn handle(cfg: &'static Config, r: Request) {
         "/icon.svg" => fixed(r, ICON, "image/svg+xml"),
         MERMAID_PATH => respond(r, 200, MERMAID.as_bytes().to_vec(), "text/javascript", "public, max-age=31536000, immutable"),
         "/api/docs" => reply(r, 200, list(cfg, &login, &mine)),
-        "/api/search" => reply(r, 200, search(&mine, &param(&query, "q").unwrap_or_default())),
-        "/api/doc" => match repo().and_then(|rp| text_of(rp, &file)) {
-            Some(md) => {
-                let t = title(&md, &file);
-                reply(r, 200, json!({ "archived": archived(&file, &t), "title": t, "html": render(&md), "ste": ste(&md) }))
-            }
+        "/api/search" => reply(r, 200, search(cfg, &mine, &param(&query, "q").unwrap_or_default())),
+        "/api/doc" => match repo().and_then(|rp| doc(cfg, rp, &file, param(&query, "lang").as_deref())) {
+            Some(v) => reply(r, 200, v),
             None => reply(r, 404, json!({ "error": "no such doc" })),
         },
         "/api/map" => match repo() {
             Some(rp) => {
                 let mut m = code_map(rp);
-                m["summaries"] = summaries(cfg, rp);
+                m["summaries"] = summaries(cfg, rp, &param(&query, "lang").unwrap_or_default());
                 reply(r, 200, m)
             }
             None => reply(r, 404, json!({ "error": "no such repository" })),
@@ -796,7 +908,7 @@ mod tests {
     #[test]
     fn repositories_by_group() {
         let r = |name: &str, groups: &[&str]| Repo { name: name.into(), title: name.into(), path: PathBuf::new(), project: String::new(), edit_url: String::new(), groups: groups.iter().map(|g| g.to_string()).collect() };
-        let mut cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], admin_groups: vec!["admins".into()], plan_url: String::new(), ticket_keys: vec![], repos: vec![r("infra", &[]), r("app", &["app-readers"]), r("site", &["site-readers"])], summaries_dir: None };
+        let mut cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], admin_groups: vec!["admins".into()], plan_url: String::new(), ticket_keys: vec![], repos: vec![r("infra", &[]), r("app", &["app-readers"]), r("site", &["site-readers"])], summaries_dir: None, translations_dir: None };
         let names = |cfg: &Config, groups: &[&str]| readable(cfg, &groups.iter().map(|g| g.to_string()).collect::<Vec<_>>()).iter().map(|r| r.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&cfg, &["admins"]), ["infra", "app", "site"]);
         assert_eq!(names(&cfg, &["app-readers", "other"]), ["app"]);
@@ -809,14 +921,14 @@ mod tests {
     #[test]
     fn search_ignores_case() {
         let r = repo("search");
-        let cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], admin_groups: vec![], plan_url: String::new(), ticket_keys: vec![], repos: vec![r], summaries_dir: None };
+        let cfg = Config { listen: String::new(), trusted_proxies: vec![], require_groups: vec![], admin_groups: vec![], plan_url: String::new(), ticket_keys: vec![], repos: vec![r], summaries_dir: None, translations_dir: None };
         let all = readable(&cfg, &[]);
-        let found = search(&all, "slog");
+        let found = search(&cfg, &all, "slog");
         assert_eq!(found["total"], 1);
         assert_eq!(found["docs"][0]["title"], "Stockage");
         assert_eq!(found["docs"][0]["hits"][0]["line"], 3);
-        assert_eq!(search(&all, "s")["total"], 0);
-        assert_eq!(search(&all, "absent")["total"], 0);
+        assert_eq!(search(&cfg, &all, "s")["total"], 0);
+        assert_eq!(search(&cfg, &all, "absent")["total"], 0);
         fs::remove_dir_all(&cfg.repos[0].path).unwrap();
     }
 
@@ -1003,13 +1115,71 @@ resource \"x\" \"y\" {
         assert_eq!(with.repos[0].project, "SHOP");
         assert!(std::panic::catch_unwind(|| config(&json!({ "trusted_proxies": ["127.0.0.1"], "plan_url": "https://p.example.org; script-src *", "repos": [{ "name": "a", "path": "/a" }] }))).is_err());
         assert!(std::panic::catch_unwind(|| config(&json!({ "trusted_proxies": ["127.0.0.1"], "repos": [{ "name": "a", "path": "/a", "project": "x;y" }] }))).is_err());
-        assert!(cfg.summaries_dir.is_none() && summaries(&cfg, &cfg.repos[0]) == json!({}));
+        assert!(cfg.summaries_dir.is_none() && summaries(&cfg, &cfg.repos[0], "fr") == json!({}));
         let dir = std::env::temp_dir().join(format!("cairn-doc-test-{}-sum", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("iac.json"), r#"{"tofu": {"tree": "ab", "text": "Décrit les invités."}, "x": {"tree": "cd"}}"#).unwrap();
+        fs::write(dir.join("iac.json"), r#"{"tofu": {"tree": "ab", "text": "Décrit les invités.", "en": "Describes the guests."}, "x": {"tree": "cd"}, "y": {"text": "Seul.", "en": ""}}"#).unwrap();
         let cfg = config(&json!({ "trusted_proxies": ["127.0.0.1"], "summaries_dir": dir.to_str().unwrap(), "repos": [{ "name": "iac", "path": "/srv/iac" }] }));
-        assert_eq!(summaries(&cfg, &cfg.repos[0]), json!({ "tofu": "Décrit les invités." }));
+        assert_eq!(summaries(&cfg, &cfg.repos[0], "fr"), json!({ "tofu": "Décrit les invités.", "y": "Seul." }));
+        assert_eq!(summaries(&cfg, &cfg.repos[0], "en"), json!({ "tofu": "Describes the guests.", "y": "Seul." }));
         fs::remove_dir_all(&dir).unwrap();
         assert!(JS.contains(&MERMAID_PATH[1..]));
+    }
+
+    #[test]
+    fn languages_of_a_doc() {
+        let all: Vec<String> = ["README.fr.md", "README.md", "docs/a.en.md", "docs/a.md", "docs/b.md", "docs/c.en.md"].map(String::from).to_vec();
+        // README.md beside README.fr.md is English
+        assert_eq!(versions(&all, "README.md"), (vec![("fr", "README.fr.md".into()), ("en", "README.md".into())], None));
+        assert_eq!(versions(&all, "README.fr.md"), versions(&all, "README.md"));
+        // ours: docs/a.md beside docs/a.en.md is French
+        assert_eq!(versions(&all, "docs/a.en.md").0, [("fr", "docs/a.md".to_string()), ("en", "docs/a.en.md".to_string())]);
+        assert_eq!(versions(&all, "docs/b.md"), (vec![], Some("docs/b.md".into())));
+        assert_eq!(versions(&all, "docs/c.en.md"), (vec![("en", "docs/c.en.md".into())], None));
+        let menu: Vec<&String> = all.iter().filter(|p| primary(&all, p) == **p).collect();
+        assert_eq!(menu, ["README.fr.md", "docs/a.md", "docs/b.md", "docs/c.en.md"]);
+    }
+
+    #[test]
+    fn doc_in_the_language_asked() {
+        let r = repo("lang");
+        fs::write(r.path.join("docs/01-a.en.md"), "# Storage
+
+The SLOG is on the NAS.
+").unwrap();
+        fs::write(r.path.join("docs/02-b.md"), "# Réseau
+
+Trois VLAN.
+").unwrap();
+        let dir = std::env::temp_dir().join(format!("cairn-doc-test-{}-tr", std::process::id()));
+        fs::create_dir_all(dir.join("iac/docs")).unwrap();
+        fs::write(dir.join("iac.json"), r#"{"docs/02-b.md": {"blob": "x", "from": "fr", "to": "en"}, "docs/01-a.md": {"from": "fr", "to": "en"}}"#).unwrap();
+        fs::write(dir.join("iac/docs/02-b.md.en.md"), "# Network
+
+Three VLANs.
+").unwrap();
+        let cfg = config(&json!({ "trusted_proxies": ["127.0.0.1"], "translations_dir": dir.to_str().unwrap(), "repos": [{ "name": "iac", "path": "/x" }] }));
+        let d = |p: &str, l: Option<&str>| doc(&cfg, &r, p, l).unwrap();
+        // written in both: the language asked, else the file as it is
+        assert_eq!(d("docs/01-a.md", Some("en"))["title"], "Storage");
+        assert_eq!(d("docs/01-a.en.md", Some("fr"))["path"], "docs/01-a.md");
+        assert_eq!(d("docs/01-a.md", None)["lang"], "fr");
+        assert_eq!(d("docs/01-a.md", None)["langs"], json!({ "fr": "hand", "en": "hand" }));
+        // one language and its translation by machine
+        let v = d("docs/02-b.md", Some("en"));
+        assert_eq!((v["title"].as_str(), v["auto"].as_bool(), v["lang"].as_str()), (Some("Network"), Some(true), Some("en")));
+        assert_eq!(d("docs/02-b.md", Some("fr"))["title"], "Réseau");
+        assert_eq!(d("docs/02-b.md", Some("fr"))["missing"], false);
+        assert_eq!(d("docs/02-b.md", None)["langs"], json!({ "fr": "hand", "en": "auto" }));
+        // a missing language: the doc as it is, and it says so
+        let found = search(&cfg, &[&r], "vlan");
+        let hits: Vec<(&str, &str, bool)> = found["docs"].as_array().unwrap().iter()
+            .map(|h| (h["title"].as_str().unwrap(), h["lang"].as_str().unwrap_or("?"), h["auto"].as_bool().unwrap())).collect();
+        assert_eq!(hits, [("Réseau", "?", false), ("Network", "en", true)]);
+        let v = d("docs/02-b.md", Some("de"));
+        assert_eq!((v["title"].as_str(), v["missing"].as_bool()), (Some("Réseau"), Some(true)));
+        assert!(doc(&cfg, &r, "../docs/02-b.md", Some("en")).is_none());
+        fs::remove_dir_all(&r.path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

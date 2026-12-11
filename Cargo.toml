@@ -1,6 +1,6 @@
 [package]
 name = "cairn-doc"
-version = "0.12.0"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.85"
 description = "One place to read and search the Markdown docs of several git repositories: one binary, no database, read-only, sign-in left to an authenticating reverse proxy"

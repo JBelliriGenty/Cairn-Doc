@@ -206,3 +206,11 @@ details.tickets .excerpt { display: block; margin-left: 2px; overflow-wrap: anyw
 .chip.state-done { color: var(--ok) }
 .chip.state-backlog, .chip.state-cancelled { color: var(--muted) }
 .copy-link code { overflow-wrap: anywhere; font-size: .85rem }
+
+/* FR | EN of a doc (0.13.0) */
+.doc-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px }
+.langs { display: inline-flex; border: 1px solid var(--muted); border-radius: 999px; overflow: hidden }
+.langs button { font: 600 12px/1.7 var(--mono); padding: 2px 12px; border: 0; background: none; color: var(--fg); cursor: pointer }
+.langs button[aria-pressed="true"] { background: var(--accent); color: var(--bg) }
+.langs button:disabled { color: var(--muted); cursor: default }
+.chip.lang { color: var(--muted) }

@@ -18,6 +18,12 @@ function el(tag, props, ...kids) {
 
 let meta = null;    // answer of /api/docs: who is signed in, the repositories and their docs
 let wanted = "";    // words of the search a doc was opened from: shown in that doc
+// Language of the docs: French by default (the reference), the choice kept in this
+// browser. `forced`: the language of the file a search result points to, once.
+const LANG_KEY = "cairn-doc-lang";
+let lang = "fr", forced = "";
+try { lang = localStorage.getItem(LANG_KEY) || "fr"; } catch (e) { /* storage blocked */ }
+const LANG_NAME = { fr: "française", en: "anglaise" };
 const view = $("#view");
 const plural = (n, one, many) => n + " " + (n > 1 ? many : one);
 
@@ -306,15 +312,36 @@ async function linkedTickets(box, repo, path) {
       t.excerpt ? el("span", { class: "meta excerpt" }, t.excerpt) : null)))));
 }
 
+// FR | EN buttons. langs: {fr: "hand" | "auto", en: …}; a missing one is disabled,
+// a translation by machine says so on its button. The choice is kept, then shown.
+function langButtons(label, shown, langs, show) {
+  return el("div", { class: "langs", role: "group", "aria-label": label }, ["fr", "en"].map(l =>
+    el("button", { type: "button", "aria-pressed": String(shown === l), disabled: !langs[l],
+      title: langs[l] === "auto" ? "Traduction automatique" : "",
+      onclick: () => {
+        lang = l;
+        try { localStorage.setItem(LANG_KEY, l); } catch (e) { /* storage blocked */ }
+        show().catch(e => view.replaceChildren(el("p", { class: "callout avertissement" }, "La demande a échoué : " + e.message)));
+      } }, l.toUpperCase() + (langs[l] === "auto" ? " (auto)" : ""))));
+}
+
+// FR | EN of a doc, when it has both.
+function langSwitch(d, repo, path) {
+  if (Object.keys(d.langs).length < 2) return "";
+  return langButtons("Langue de la doc", d.lang, d.langs, () => showDoc(repo, path));
+}
+
 async function showDoc(repo, path) {
-  const d = await api("api/doc?repo=" + encodeURIComponent(repo) + "&path=" + encodeURIComponent(path));
+  const want = forced || lang;
+  forced = "";
+  const d = await api("api/doc?repo=" + encodeURIComponent(repo) + "&path=" + encodeURIComponent(path) + "&lang=" + encodeURIComponent(want));
   const tpl = document.createElement("template");
   tpl.innerHTML = d.html;   // made by the server: the raw HTML of the doc is escaped there
-  enhance(tpl.content, repo, path);
+  enhance(tpl.content, repo, d.path);   // the file shown: its links and images are relative to it
   const heads = [...tpl.content.querySelectorAll("h2")];
   const toc = heads.length > 2 && el("details", { class: "toc" }, el("summary", {}, "Sommaire"),
     el("ul", {}, heads.map(h => el("li", {}, el("a", { href: "#", onclick: ev => { ev.preventDefault(); h.scrollIntoView({ behavior: "smooth" }); } }, h.textContent)))));
-  const art = el("article", {}, tpl.content);
+  const art = el("article", d.lang ? { lang: d.lang } : {}, tpl.content);
   document.title = d.title + " · Cairn Doc";
   // An archive says so first, with the way to the doc up to date when there is one.
   let banner = "";
@@ -324,8 +351,13 @@ async function showDoc(repo, path) {
     banner = el("p", { class: "callout note" }, "Archive : cette doc est gardée pour l'histoire. Elle n'est plus à jour.",
       live ? [" État actuel : ", el("a", { href: docHref(repo, now) }, live.title), "."] : "");
   }
+  const source = Object.keys(d.langs).find(l => d.langs[l] === "hand");
+  const langNote = d.auto ? el("p", { class: "callout note" }, "Traduction automatique (Claude Haiku) de la version " + LANG_NAME[source] + ". La version " + LANG_NAME[source] + " fait foi.")
+    : d.missing && LANG_NAME[want] ? el("p", { class: "callout note" }, "Pas de version " + LANG_NAME[want] + " : la doc s'affiche dans sa langue d'origine.")
+    : "";
   const tickets = el("div", { class: "tickets-box" });
-  view.replaceChildren(el("p", { class: "eyebrow" }, repoOf(repo).title + " · " + path), banner, steBox(d.ste) || "", tickets, toc || "", art);
+  view.replaceChildren(el("div", { class: "doc-head" }, el("p", { class: "eyebrow" }, repoOf(repo).title + " · " + d.path), langSwitch(d, repo, path)),
+    langNote, banner, steBox(d.ste) || "", tickets, toc || "", art);
   linkedTickets(tickets, repo, path);
   if (wanted) reveal(art, wanted);
   else scrollTo(0, 0);
@@ -354,7 +386,8 @@ async function showSearch(typed) {
   document.title = "Recherche · Cairn Doc";
   view.replaceChildren(el("h1", {}, "Recherche : " + typed), el("p", { class: "meta" }, result),
     ...r.docs.map(d => el("section", { class: "hit" },
-      el("span", {}, el("a", { class: "hit-title", href: docHref(d.repo, d.path), onclick: () => { wanted = q; } }, d.title), d.archived && [" ", archiveChip()]),
+      el("span", {}, el("a", { class: "hit-title", href: docHref(d.repo, d.path), onclick: () => { wanted = q; forced = d.lang || ""; } }, d.title),
+        d.lang && [" ", el("span", { class: "chip lang" }, d.lang.toUpperCase() + (d.auto ? " (auto)" : ""))], d.archived && [" ", archiveChip()]),
       el("span", { class: "meta" }, repoOf(d.repo).title + " · " + d.path),
       el("ul", {}, d.hits.slice(0, 4).map(h => el("li", {}, marked(h.text, q))),
         d.hits.length > 4 && el("li", { class: "meta" }, "et " + plural(d.hits.length - 4, "autre passage", "autres passages"))))));
@@ -574,7 +607,7 @@ const mapHref = (repo, name) => "#/c/" + repo + (name ? "/" + name.split("/").ma
 // folder: "" (whole repository) or the folder of the address "#/c/<repo>/<folder>".
 // file: the file of the address "#/c/<repo>/<folder>?f=<path>", shown at once.
 async function showMap(repo, folder, file) {
-  const { files, summaries = {} } = await api("api/map?repo=" + encodeURIComponent(repo));
+  const { files, summaries = {} } = await api("api/map?repo=" + encodeURIComponent(repo) + "&lang=" + encodeURIComponent(lang));
   const r = repoOf(repo);
   document.title = "Comprendre " + r.title + " · Cairn Doc";
   document.body.classList.add("wide");
@@ -713,7 +746,9 @@ async function showMap(repo, folder, file) {
       el("div", {}, el("p", { class: "eyebrow" }, r.title + " · code"), el("h1", {}, "Comprendre " + r.title),
         el("p", { class: "meta" }, plural(files.length, "fichier", "fichiers") + " de code, " + fmt(lines) + " lignes, " + fmt(links) + " " + (links > 1 ? "liens" : "lien") + " entre fichiers. ",
           el("details", { class: "help" }, el("summary", {}, "Comment lire cette carte ?"), el("p", {}, help)))),
-      el("div", { class: "control" }, el("label", { for: id }, "Profondeur des dossiers"), range, out)),
+      el("div", { class: "control" }, el("label", { for: id }, "Profondeur des dossiers"), range, out,
+        // the language of the sentences of the folders (Claude writes both)
+        langButtons("Langue des résumés", lang, { fr: "hand", en: "auto" }, () => route()))),
     canvas, code, side);
   draw();
   // the file of the address, if its folder is on the map
